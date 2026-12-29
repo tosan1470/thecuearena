@@ -31,12 +31,25 @@ const MAX_SHOT_SPEED = 1350; // px/s at 100% power for ordinary shots
 const MAX_BREAK_SPEED = 1700; // stronger opening break only
 const NORMAL_BALL_MAX_SPEED = 1400;
 const BREAK_BALL_MAX_SPEED = 1750;
-const ROLL_DECEL = 240;      // px/s², the single friction model (constant rolling resistance)
-const STOP_VEL = 6;          // px/s below which a ball is considered stopped
+const ROLL_DECEL_FAST = 240; // px/s² at stroke speed; keeps break travel controlled
+const ROLL_DECEL_SLOW = 65;  // px/s² near rest; avoids an abrupt stop
+const ROLL_BLEND_SPEED = 300; // blend between slow roll and fast cloth resistance
+const STOP_VEL = 2;          // snap only when motion is effectively invisible
 const AIM_DEAD = 14;         // px around the cue ball where the aim angle is frozen
 const POWER_DIST = 200;      // px of pull-back (beyond the dead zone) for 100% power
 const SPIN_RAMP = 0.12;      // s over which follow/draw is transferred after contact
 const BALL_GAP = 2 * R + 0.6; // rack spacing: ball diameter plus a hair
+
+// Blend the resistance continuously so the last part of a roll tapers naturally.
+// A positive low-speed minimum prevents balls creeping indefinitely.
+function rollingSpeedAfterStep(speed, dt) {
+  if (speed <= STOP_VEL) return 0;
+  const t = Math.min(speed / ROLL_BLEND_SPEED, 1);
+  const blend = t * t * (3 - 2 * t);
+  const decel = ROLL_DECEL_SLOW + (ROLL_DECEL_FAST - ROLL_DECEL_SLOW) * blend;
+  const next = Math.max(0, speed - decel * dt);
+  return next <= STOP_VEL ? 0 : next;
+}
 
 // Adapt these two lines to your match object's real field names.
 function resolveSeat(match, userId) {
@@ -830,8 +843,8 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           const v = b.body.velocity;
           const speed = Math.hypot(v.x, v.y);
           if (speed > 0) {
-            const next = speed - ROLL_DECEL * dt;
-            if (next <= STOP_VEL) v.set(0, 0);
+            const next = rollingSpeedAfterStep(speed, dt);
+            if (next === 0) v.set(0, 0);
             else v.scale(next / speed);
           }
           this._prev.set(b, { x: v.x, y: v.y });
