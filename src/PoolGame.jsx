@@ -26,29 +26,100 @@ const SIZE = 32;
 const R = SIZE / 2 - 2; // ball radius used by physics
 const groupOf = (n) => (n === 8 ? "eight" : n <= 7 ? "solids" : "stripes");
 
-// Physics / control tuning
-const MAX_SHOT_SPEED = 1650; // px/s at 100% power for ordinary shots
-const MAX_BREAK_SPEED = 2050; // stronger opening break only
-const NORMAL_BALL_MAX_SPEED = 1700;
-const BREAK_BALL_MAX_SPEED = 2100;
-const ROLL_DECEL_FAST = 290; // px/s² at stroke speed; keeps break travel controlled
-const ROLL_DECEL_SLOW = 75;  // px/s² near rest; avoids an abrupt stop
-const ROLL_BLEND_SPEED = 285; // blend between slow roll and fast cloth resistance
-const STOP_VEL = 2;          // snap only when motion is effectively invisible
-const AIM_DEAD = 14;         // px around the cue ball where the aim angle is frozen
-const POWER_DIST = 200;      // px of pull-back (beyond the dead zone) for 100% power
-const SPIN_RAMP = 0.12;      // s over which follow/draw is transferred after contact
-const BALL_GAP = 2 * R + 0.6; // rack spacing: ball diameter plus a hair
+// Pool physics in table pixels. The 820px playing length represents a 2.54m
+// (9-foot) playing surface. Values are approximate equipment calibration,
+// with separate cloth sliding, rolling, ball impact and cushion response.
+// Reference: https://drdavepoolinfo.com/faq/physics/physical-properties/
+const PX_PER_METRE = 820 / 2.54;
+const GRAVITY = 9.81 * PX_PER_METRE;
+const SLIDE_DECEL = 0.20 * GRAVITY;
+const ROLL_DECEL = 0.015 * GRAVITY;
+const BALL_RESTITUTION = 0.96;
+const BALL_FRICTION = 0.05;
+const RAIL_RESTITUTION = 0.76;
+const RAIL_FRICTION = 0.14;
+const SPIN_DECEL = 10 * R;
+const STOP_VEL = 0.65;       // subpixel motion only
+const PHYSICS_DT = 1 / 480;
+const MAX_SHOT_SPEED = 1650;
+const MAX_BREAK_SPEED = 2350;
+const AIM_DEAD = 14;
+const POWER_DIST = 200;
+const BALL_GAP = 2 * R + 0.6;
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+const shotSpeed = (power, isBreak) =>
+  (isBreak ? MAX_BREAK_SPEED : MAX_SHOT_SPEED) * Math.pow(clamp(power / 100, 0, 1), 1.15);
 
-// Blend the resistance continuously so the last part of a roll tapers naturally.
-// A positive low-speed minimum prevents balls creeping indefinitely.
-function rollingSpeedAfterStep(speed, dt) {
-  if (speed <= STOP_VEL) return 0;
-  const t = Math.min(speed / ROLL_BLEND_SPEED, 1);
-  const blend = t * t * (3 - 2 * t);
-  const decel = ROLL_DECEL_SLOW + (ROLL_DECEL_FAST - ROLL_DECEL_SLOW) * blend;
-  const next = Math.max(0, speed - decel * dt);
-  return next <= STOP_VEL ? 0 : next;
+// rx, ry represent the surface speed associated with horizontal angular
+// velocity; when v == r, the ball is rolling without slipping. A solid
+// sphere has I = 2/5 mR², so friction changes r by 2.5 times the impulse/m.
+function resetMotion(b) {
+  b.vx = b.vy = b.rx = b.ry = b.side = 0;
+}
+function stepCloth(b, dt) {
+  const sx = b.vx - b.rx, sy = b.vy - b.ry;
+  const slip = Math.hypot(sx, sy);
+  let remaining = dt;
+  if (slip > 1e-8) {
+    const slideTime = Math.min(dt, slip / (3.5 * SLIDE_DECEL));
+    const dv = SLIDE_DECEL * slideTime;
+    const ix = sx / slip * dv, iy = sy / slip * dv;
+    b.vx -= ix; b.vy -= iy;
+    b.rx += 2.5 * ix; b.ry += 2.5 * iy;
+    remaining -= slideTime;
+  }
+  if (remaining > 1e-10) {
+    const speed = Math.hypot(b.vx, b.vy);
+    const next = Math.max(0, speed - ROLL_DECEL * remaining);
+    const k = speed > 0 ? next / speed : 0;
+    b.vx *= k; b.vy *= k;
+    b.rx = b.vx; b.ry = b.vy;
+  }
+  // Don't kill a temporarily stationary cue ball with residual draw/follow.
+  if (Math.hypot(b.vx, b.vy) <= STOP_VEL &&
+      Math.hypot(b.rx, b.ry) <= STOP_VEL) {
+    b.vx = b.vy = b.rx = b.ry = 0;
+  }
+  b.side = Math.sign(b.side) * Math.max(0, Math.abs(b.side) - SPIN_DECEL * dt);
+}
+function isResting(b) {
+  return b.vx === 0 && b.vy === 0 && b.rx === 0 && b.ry === 0;
+}
+// Equal-mass circular contact: normal impulse transfers momentum along the
+// actual line of centres; tangent impulse is limited by contact friction.
+// No axis-dependent collision response or extra energy from overlap repair.
+function collideBalls(a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const d2 = dx * dx + dy * dy, diameter = 2 * R;
+  if (d2 >= diameter * diameter) return 0;
+  const d = Math.sqrt(d2);
+  const nx = d > 1e-8 ? dx / d : 1, ny = d > 1e-8 ? dy / d : 0;
+  const tx = -ny, ty = nx;
+  const overlap = (diameter - d) * 0.5;
+  a.x -= nx * overlap; a.y -= ny * overlap;
+  b.x += nx * overlap; b.y += ny * overlap;
+  const closing = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
+  if (closing <= 0) return 0;
+  const jn = (1 + BALL_RESTITUTION) * closing * 0.5;
+  const tangentSlip = (a.vx - b.vx) * tx + (a.vy - b.vy) * ty + a.side + b.side;
+  const jt = clamp(tangentSlip / 7, -BALL_FRICTION * jn, BALL_FRICTION * jn);
+  a.vx -= jn * nx + jt * tx; a.vy -= jn * ny + jt * ty;
+  b.vx += jn * nx + jt * tx; b.vy += jn * ny + jt * ty;
+  a.side -= 2.5 * jt; b.side -= 2.5 * jt;
+  return closing;
+}
+// Cushion normal restitution and a bounded tangential impulse. Side spin
+// can alter the rebound angle, but friction cannot add kinetic energy.
+function cushionBounce(b, nx, ny) {
+  const vn = b.vx * nx + b.vy * ny;
+  if (vn >= 0) return 0;
+  const tx = -ny, ty = nx, normalImpulse = -(1 + RAIL_RESTITUTION) * vn;
+  const vt = b.vx * tx + b.vy * ty;
+  const jt = clamp(-(vt - b.side) / 3.5, -RAIL_FRICTION * normalImpulse, RAIL_FRICTION * normalImpulse);
+  b.vx += normalImpulse * nx + jt * tx;
+  b.vy += normalImpulse * ny + jt * ty;
+  b.side -= 2.5 * jt;
+  return -vn;
 }
 
 // Adapt these two lines to your match object's real field names.
@@ -458,10 +529,6 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.headX = this.left + this.tW * 0.25;     // head string / cue-ball spot
         this.footX = this.left + this.tW * 0.65;     // rack apex / foot spot
 
-        this.physics.world.setBounds(this.left, this.top, this.tW, this.tH);
-        this.physics.world.on("worldbounds", this.onWorldBounds, this);
-        this.physics.world.on("worldstep", this.onWorldStep, this);
-        this.spinPush = null;
         this.aimAngle = null;
 
         this.currentPlayer = 1;
@@ -472,12 +539,11 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.shot = null;
 
         this.shooting = false;
-        this.shotFired = false;
         this.isDragging = false;
         this.power = 0;
         this.winner = null;
-        this.settleFrames = 0;
-        this.SETTLE_NEEDED = 14;
+        this.settleTime = 0;
+        this.simAccumulator = 0;
 
         this.placing = false;
         this.placeZone = null;
@@ -485,9 +551,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.cueAnimating = false;
         this.cueAnimT = 0;
         this.cueAnimShot = null;
-        this.cueSide = 0;
-        this.cueVert = 0;
-        this._prev = new Map();
+        this.cueImpactDone = false;
 
         this.clockRunning = false;
         this.remainMs = TURN_SECONDS * 1000;
@@ -513,7 +577,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           pg.lineStyle(1, 0x3d1c08, 0.5); pg.strokeCircle(p.x, p.y, 14);
         });
 
-        this.cueBall = this.physics.add.image(this.headX, this.tY, "cueball");
+        this.cueBall = this.add.image(this.headX, this.tY, "cueball");
         this.setupBall(this.cueBall); this.cueBall.num = 0;
 
         this.balls = [];
@@ -522,7 +586,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         for (let row = 0; row < 5; row++) {
           for (let col = 0; col <= row; col++) {
             const num = order[idx++];
-            const b = this.physics.add.image(
+            const b = this.add.image(
               this.footX + row * BALL_GAP * 0.866,
               this.tY + (col - row / 2) * BALL_GAP,
               `b${num}`
@@ -531,14 +595,6 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
             this.balls.push(b);
           }
         }
-
-        this.physics.add.collider(this.cueBall, this.balls, (cue, ball) => this.onCueHit(cue, ball));
-        for (let i = 0; i < this.balls.length; i++)
-          for (let j = i + 1; j < this.balls.length; j++)
-            this.physics.add.collider(this.balls[i], this.balls[j], (a) => {
-              const spd = Math.hypot(a.body.velocity.x, a.body.velocity.y);
-              if (spd > 40) playBallHit(Math.min(spd / 10, 80));
-            });
 
         this.aimGfx = this.add.graphics().setDepth(9);
         this.cueGfx = this.add.graphics().setDepth(11);
@@ -551,12 +607,13 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       }
 
       setupBall(b) {
-        b.setCircle(R, SIZE / 2 - R, SIZE / 2 - R);
-        b.setBounce(0.92);
-        b.setCollideWorldBounds(true);
-        b.body.onWorldBounds = true;
+        resetMotion(b);
         b.setDepth(5);
-        b.setMaxVelocity(NORMAL_BALL_MAX_SPEED);
+      }
+
+      resetBall(b, x, y) {
+        resetMotion(b);
+        b.setPosition(x, y).setActive(true).setVisible(true);
       }
 
       buildTable() {
@@ -628,9 +685,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         if (this.placing) {
           const live = this.cueBall.active;
           const spot = this.findSpot(live ? this.cueBall.x : this.headX, live ? this.cueBall.y : this.tY);
-          if (live) this.cueBall.body.reset(spot.x, spot.y);
-          else this.cueBall.enableBody(true, spot.x, spot.y, true, true);
-          this.cueBall.setVelocity(0, 0);
+          this.resetBall(this.cueBall, spot.x, spot.y);
           this.drawPlaceRing(true);
         }
         this.pushUi({ turn: next, ballsMoving: false, placing: this.placing, power: 0, message });
@@ -642,7 +697,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.isDragging = false;
         if (this.placing) {
           const spot = this.findSpot(this.cueBall.x, this.cueBall.y);
-          this.cueBall.body.reset(spot.x, spot.y);
+          this.resetBall(this.cueBall, spot.x, spot.y);
           this.placing = false;
         }
         const next = this.currentPlayer === 1 ? 2 : 1;
@@ -687,7 +742,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         const maxX = this.placeZone ? Math.min(this.right - R - 2, this.placeZone.maxX) : this.right - R - 2;
         const x = Phaser.Math.Clamp(ptr.x, this.left + R + 2, maxX);
         const y = Phaser.Math.Clamp(ptr.y, this.top + R + 2, this.bottom - R - 2);
-        this.cueBall.body.reset(x, y);
+        this.resetBall(this.cueBall, x, y);
         this.drawPlaceRing(this.isSpotValid(x, y));
       }
 
@@ -745,9 +800,10 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
 
         this.cueAnimating = true;
         this.cueAnimT = 0;
+        this.cueImpactDone = false;
         this.cueAnimShot = {
           nx: Math.cos(this.aimAngle), ny: Math.sin(this.aimAngle), power: this.power,
-          spd: (this.isBreakShot ? MAX_BREAK_SPEED : MAX_SHOT_SPEED) * (this.power / 100),
+          spd: shotSpeed(this.power, this.isBreakShot),
           cx: this.cueBall.x, cy: this.cueBall.y, spin: { ...spinRef.current },
         };
         this.clockRunning = false;
@@ -787,85 +843,79 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         seg(10, 0x3a1a08, 0.85, 255, 270);
       }
 
-      // ── Spin physics ──────────────────────────────────────────────────────
-      // Vertical spin (follow / draw) and side throw are applied at first ball contact.
-      // Side spin also kicks the cue ball sideways off the first rail it meets.
-      onCueHit(cue, ball) {
-        const spd = Math.hypot(cue.body.velocity.x, cue.body.velocity.y);
-        if (spd > 40) playBallHit(Math.min(spd / 10, 100));
-        const s = this.shot;
-        if (!s || s.contact) return;
-        s.contact = true;
-        s.firstHit = ball.num;
-
-        const pv = this._prev.get(cue);
-        const pre = pv ? Math.hypot(pv.x, pv.y) : 0;
-        if (pre < 1) return;
-        const dx = pv.x / pre, dy = pv.y / pre;
-
-        // Follow (top spin, y < 0) pushes the cue ball on; draw (y > 0) pulls it back.
-        // Applied gradually in onWorldStep (cloth friction converts spin to motion over
-        // a moment) instead of as an instant velocity jump inside the collision callback.
-        const k = -this.cueVert * pre * 0.45;
-        this.spinPush = { x: dx * k, y: dy * k, left: SPIN_RAMP };
-
-        // Side spin: cue ball squirts one way, object ball is thrown the other.
-        const rot = (v, a) => {
-          const c = Math.cos(a), sn = Math.sin(a);
-          const x = v.x * c - v.y * sn, y = v.x * sn + v.y * c;
-          v.x = x; v.y = y;
-        };
-        rot(cue.body.velocity, this.cueSide * 0.04);
-        rot(ball.body.velocity, -this.cueSide * 0.06);
-        this.cueVert = 0;
-        this.cueSide *= 0.5;
+      // ── Fixed-step planar billiards simulation ──────────────────────────
+      checkPocket(b) {
+        if (!b.active) return false;
+        if (!this.pocketPositions.some((p) => (b.x - p.x) ** 2 + (b.y - p.y) ** 2 < 22 ** 2)) return false;
+        resetMotion(b);
+        b.setActive(false).setVisible(false);
+        playPocket();
+        if (b.num === 0) this.shot.cuePotted = true;
+        else {
+          this.pottedAll.push(b.num);
+          this.shot.potted.push(b.num);
+        }
+        return true;
       }
 
-      // Runs after every fixed physics step, so friction and spin transfer don't
-      // depend on the display frame rate. _prev holds each ball's velocity at the end
-      // of the previous step, i.e. its pre-impact velocity inside collision callbacks.
-      onWorldStep() {
-        if (!this.shotFired) return;
-        const dt = 1 / this.physics.world.fps;
-        const cue = this.cueBall;
+      constrainBall(b) {
+        if (!b.active || this.checkPocket(b)) return;
+        let hit = 0;
+        if (b.x < this.left + R) {
+          b.x = this.left + R; hit = Math.max(hit, cushionBounce(b, 1, 0));
+        } else if (b.x > this.right - R) {
+          b.x = this.right - R; hit = Math.max(hit, cushionBounce(b, -1, 0));
+        }
+        if (b.y < this.top + R) {
+          b.y = this.top + R; hit = Math.max(hit, cushionBounce(b, 0, 1));
+        } else if (b.y > this.bottom - R) {
+          b.y = this.bottom - R; hit = Math.max(hit, cushionBounce(b, 0, -1));
+        }
+        if (hit > 0) {
+          if (this.shot.contact) this.shot.railAfter = true;
+          if (hit > 60) playWallBounce();
+        }
+        this.checkPocket(b);
+      }
 
-        const sp = this.spinPush;
-        if (sp && cue.active) {
-          const f = Math.min(dt, sp.left) / SPIN_RAMP;
-          cue.body.velocity.x += sp.x * f;
-          cue.body.velocity.y += sp.y * f;
-          sp.left -= dt;
-          if (sp.left <= 0) this.spinPush = null;
+      physicsStep(dt) {
+        const balls = [this.cueBall, ...this.balls].filter((b) => b.active);
+        for (const b of balls) {
+          stepCloth(b, dt * 0.5);
+          b.x += b.vx * dt;
+          b.y += b.vy * dt;
+          stepCloth(b, dt * 0.5);
+          this.constrainBall(b);
         }
 
-        [cue, ...this.balls].forEach((b) => {
-          if (!b.active || !b.body) return;
-          const v = b.body.velocity;
-          const speed = Math.hypot(v.x, v.y);
-          if (speed > 0) {
-            const next = rollingSpeedAfterStep(speed, dt);
-            if (next === 0) v.set(0, 0);
-            else v.scale(next / speed);
+        // Revisit contact clusters to resolve a rack impact without giving
+        // touching balls artificial speed. All pairs use the same mass.
+        for (let pass = 0; pass < 4; pass++) {
+          for (let i = 0; i < balls.length; i++) {
+            const a = balls[i];
+            if (!a.active) continue;
+            for (let j = i + 1; j < balls.length; j++) {
+              const b = balls[j];
+              if (!b.active) continue;
+              const impact = collideBalls(a, b);
+              if (impact <= 0) continue;
+              if (!this.shot.contact && (a.num === 0 || b.num === 0)) {
+                this.shot.contact = true;
+                this.shot.firstHit = a.num === 0 ? b.num : a.num;
+              }
+              if (impact > 40) playBallHit(Math.min(impact / 10, 100));
+            }
           }
-          this._prev.set(b, { x: v.x, y: v.y });
-        });
-      }
-
-      onWorldBounds(body, up, down, left, right) {
-        const b = body.gameObject;
-        if (!b || !this.shotFired) return;
-        const pv = this._prev.get(b);
-        const pspd = pv ? Math.hypot(pv.x, pv.y) : 0;
-        if (pspd > 80) playWallBounce();
-        if (this.shot && this.shot.contact) this.shot.railAfter = true;
-
-        if (b === this.cueBall && Math.abs(this.cueSide) > 0.02 && pspd > 40) {
-          const dx = pv.x / pspd, dy = pv.y / pspd;
-          const rpx = -dy, rpy = dx; // right-hand perpendicular of travel direction
-          const kick = this.cueSide * pspd * 0.3;
-          if (left || right) b.body.velocity.y += rpy * kick;
-          else b.body.velocity.x += rpx * kick;
-          this.cueSide *= 0.5;
+          for (const b of balls) this.constrainBall(b);
+        }
+        const stopped = balls.every((b) => !b.active || isResting(b));
+        this.settleTime = stopped ? this.settleTime + dt : 0;
+        if (this.settleTime >= 0.15) {
+          this.shooting = false;
+          this.settleTime = 0;
+          this.simAccumulator = 0;
+          for (const b of balls) if (b.active) resetMotion(b);
+          this.resolveTurn();
         }
       }
 
@@ -878,16 +928,14 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           ax = nx * Math.cos(a) - ny * Math.sin(a);
           ay = nx * Math.sin(a) + ny * Math.cos(a);
         }
-        this.cueSide = spin.x;
-        this.cueVert = spin.y;
-        this.spinPush = null;
-        // Raise the velocity cap only during the opening break, including transfer to rack balls.
-        const ballSpeedCap = this.isBreakShot ? BREAK_BALL_MAX_SPEED : NORMAL_BALL_MAX_SPEED;
-        for (const b of [this.cueBall, ...this.balls]) {
-          if (b.active && b.body) b.setMaxVelocity(ballSpeedCap);
-        }
-        this.cueBall.setVelocity(ax * spd, ay * spd);
-        this._prev.set(this.cueBall, { x: ax * spd, y: ay * spd });
+        const cue = this.cueBall;
+        resetMotion(cue);
+        cue.vx = ax * spd; cue.vy = ay * spd;
+        // A centre strike initially slides. Top/bottom tip offset supplies
+        // follow/draw through horizontal spin, not an artificial push.
+        cue.rx = -spin.y * spd * 1.5 * ax;
+        cue.ry = -spin.y * spd * 1.5 * ay;
+        cue.side = spin.x * spd * 1.25;
 
         const myType = this.playerType[this.currentPlayer];
         this.shot = {
@@ -897,13 +945,13 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         };
         playBallHit(power);
         this.shooting = true;
-        this.shotFired = true;
-        this.settleFrames = 0;
+        this.settleTime = 0;
+        this.simAccumulator = 0;
         setUi((s) => ({ ...s, ballsMoving: true }));
       }
 
       // ── Frame loop ────────────────────────────────────────────────────────
-      update() {
+      update(_time, frameDelta) {
         const now = Date.now();
         const dt = now - this.lastTick;
         this.lastTick = now;
@@ -916,53 +964,39 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           if (this.remainMs <= 0) { this.clockRunning = false; this.timeoutTurn(); }
         }
 
+        let launchedThisFrame = false;
         if (this.cueAnimating) {
-          this.cueAnimT += dt / 1000;
+          this.cueAnimT += Math.min(Math.max(frameDelta ?? dt, 0), 100) / 1000;
           const { nx, ny, power, cx, cy } = this.cueAnimShot;
           const LUNGE = 0.075, FADE = 0.14;
           this.cueGfx.clear(); this.aimGfx.clear();
           const base = 18 + power * 0.4;
           if (this.cueAnimT < LUNGE) {
             const p = this.cueAnimT / LUNGE;
-            this._drawCueRaw(cx, cy, nx, ny, base * (1 - p) - 4 * p, 1.0);
+            this._drawCueRaw(cx, cy, nx, ny, base * (1 - p) + R * p, 1.0);
           } else {
+            if (!this.cueImpactDone) {
+              this.cueImpactDone = true;
+              this.fireShot();
+              launchedThisFrame = true;
+            }
             const f = (this.cueAnimT - LUNGE) / FADE;
             if (f < 1) {
-              this._drawCueRaw(cx, cy, nx, ny, base * f * 0.5, 1.0 - f);
+              this._drawCueRaw(cx, cy, nx, ny, R + 5 * f, 1.0 - f);
             } else {
               this.cueGfx.clear();
               this.cueAnimating = false;
-              this.fireShot();
             }
           }
-          return;
         }
 
-        if (!this.shooting) return;
-
-        // Pocketing: record only; rules are judged once everything stops.
-        this.balls.forEach((b) => {
-          if (!b.active) return;
-          if (this.pocketPositions.some((p) => Phaser.Math.Distance.Between(b.x, b.y, p.x, p.y) < 22)) {
-            playPocket();
-            b.disableBody(true, true);
-            this.pottedAll.push(b.num);
-            this.shot.potted.push(b.num);
-          }
-        });
-        if (this.cueBall.active &&
-            this.pocketPositions.some((p) => Phaser.Math.Distance.Between(this.cueBall.x, this.cueBall.y, p.x, p.y) < 22)) {
-          playPocket();
-          this.cueBall.disableBody(true, true);
-          this.shot.cuePotted = true;
-        }
-
-        const active = [this.cueBall, ...this.balls].filter((b) => b.active && b.body);
-        const stopped = active.every((b) => b.body.velocity.x === 0 && b.body.velocity.y === 0);
-        this.settleFrames = stopped ? this.settleFrames + 1 : 0;
-        if (this.settleFrames >= this.SETTLE_NEEDED && this.shotFired) {
-          this.shotFired = false; this.shooting = false; this.settleFrames = 0;
-          this.resolveTurn();
+        if (!this.shooting || launchedThisFrame) return;
+        // Limit catch-up after a sleeping tab; normal rendering at any frame
+        // rate drives the same 480 physics steps per simulated second.
+        this.simAccumulator += Math.min(Math.max(frameDelta ?? dt, 0), 100) / 1000;
+        while (this.shooting && this.simAccumulator + 1e-10 >= PHYSICS_DT) {
+          this.simAccumulator -= PHYSICS_DT;
+          this.physicsStep(PHYSICS_DT);
         }
       }
 
@@ -1015,8 +1049,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         if (respot8) {
           const ball8 = this.balls.find((b) => b.num === 8);
           const spot = this.findSpot(this.footX, this.tY, ball8, null);
-          ball8.enableBody(true, spot.x, spot.y, true, true);
-          ball8.setVelocity(0, 0);
+          this.resetBall(ball8, spot.x, spot.y);
         }
 
         if (foul) {
@@ -1060,7 +1093,6 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       parent: mountRef.current,
       backgroundColor: "#0d1117",
       scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH, width: 1000, height: 600 },
-      physics: { default: "arcade", arcade: { debug: false, gravity: { x: 0, y: 0 }, fps: 240 } },
       scene: PoolScene,
     });
 
