@@ -44,7 +44,13 @@ const PHYSICS_DT = 1 / 480;
 const MAX_SHOT_SPEED = 1650;
 const MAX_BREAK_SPEED = 2350;
 const AIM_DEAD = 14;
-const POWER_DIST = 200;
+const MIN_POWER = 2;
+const POCKET_RADIUS = 22;
+const CORNER_POCKET_BACK = 3;
+const SIDE_POCKET_BACK = 10;
+// The mouth includes the lip of the opening, so the ball can drop at the
+// cushion line even when the pocket centre is recessed into the rail.
+const POCKET_CAPTURE_RADIUS = 30;
 const BALL_GAP = 2 * R + 0.6;
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 const shotSpeed = (power, isBreak) =>
@@ -138,6 +144,7 @@ function makeUi(match) {
     neutral: [],
     message: "Break! Player 1's turn",
     power: 0,
+    controlEpoch: 0,
     ballsMoving: false,
     placing: false,
     winner: null,
@@ -412,31 +419,93 @@ function SpinIndicator({ spin, onChange, disabled }) {
   );
 }
 
-function PowerMeter({ pct }) {
+function PowerMeter({ pct, disabled, onChange, onRelease }) {
+  const activePointer = useRef(null);
   const color = pct > 70 ? "#ef4444" : pct > 40 ? "#f59e0b" : "#22c55e";
-  const segments = 10;
+  const readPower = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return Math.round(clamp((rect.bottom - e.clientY) / Math.max(1, rect.height), 0, 1) * 100);
+  };
+  const cancel = () => {
+    if (activePointer.current === null) return;
+    activePointer.current = null;
+    onChange(0);
+  };
   return (
     <div style={{
-      display: "flex", flexDirection: "column", alignItems: "center", gap: 6, padding: "12px 10px",
-      background: "rgba(0,0,0,0.55)", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 12, minHeight: 200,
+      display: "flex", flexDirection: "column", alignItems: "center", gap: 8, padding: "12px 8px",
+      background: "rgba(0,0,0,0.55)", border: "1px solid rgba(232,201,122,0.25)", borderRadius: 12,
+      flexShrink: 0, opacity: disabled ? 0.5 : 1,
     }}>
-      <div style={{ color: "#555", fontSize: 9, letterSpacing: 1, writingMode: "vertical-rl", transform: "rotate(180deg)", marginBottom: 6 }}>POWER</div>
-      <div style={{ display: "flex", flexDirection: "column-reverse", gap: 3, flex: 1, justifyContent: "flex-start" }}>
-        {Array.from({ length: segments }).map((_, i) => {
-          const threshold = (i + 1) * (100 / segments);
-          const filled = pct >= threshold;
-          const seg = threshold > 70 ? "#ef4444" : threshold > 40 ? "#f59e0b" : "#22c55e";
+      <div style={{ color: "#e8c97a", fontSize: 10, fontWeight: "bold", letterSpacing: 1 }}>POWER</div>
+      <div
+        role="slider"
+        aria-label="Shot power. Drag up and release to shoot, or adjust with arrow keys and press Enter."
+        aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
+        aria-disabled={disabled} tabIndex={disabled ? -1 : 0}
+        onPointerDown={(e) => {
+          if (disabled || e.button !== 0 || activePointer.current !== null) return;
+          e.preventDefault(); e.stopPropagation();
+          e.currentTarget.focus({ preventScroll: true });
+          e.currentTarget.setPointerCapture(e.pointerId);
+          activePointer.current = e.pointerId;
+          onChange(readPower(e));
+        }}
+        onPointerMove={(e) => {
+          if (disabled || activePointer.current !== e.pointerId) return;
+          e.preventDefault(); e.stopPropagation();
+          onChange(readPower(e));
+        }}
+        onPointerUp={(e) => {
+          if (activePointer.current !== e.pointerId) return;
+          e.preventDefault(); e.stopPropagation();
+          activePointer.current = null;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const outside = e.clientX < rect.left - 36 || e.clientX > rect.right + 36;
+          if (disabled || outside) { onChange(0); return; }
+          const power = readPower(e);
+          if (power >= MIN_POWER) onRelease(power);
+          else onChange(0);
+        }}
+        onPointerCancel={cancel}
+        onLostPointerCapture={cancel}
+        onKeyDown={(e) => {
+          if (disabled || activePointer.current !== null) return;
+          let next = pct;
+          if (e.key === "ArrowUp" || e.key === "ArrowRight") next += 5;
+          else if (e.key === "ArrowDown" || e.key === "ArrowLeft") next -= 5;
+          else if (e.key === "PageUp") next += 20;
+          else if (e.key === "PageDown") next -= 20;
+          else if (e.key === "Home" || e.key === "Escape") next = 0;
+          else if (e.key === "End") next = 100;
+          else if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            if (!e.repeat && pct >= MIN_POWER) onRelease(pct);
+            return;
+          } else return;
+          e.preventDefault();
+          onChange(clamp(next, 0, 100));
+        }}
+        style={{
+          width: 44, height: 190, display: "flex", flexDirection: "column-reverse", gap: 3,
+          cursor: disabled ? "default" : "ns-resize", touchAction: "none",
+          border: "1px solid #51432a", borderRadius: 6, background: "#12131a", padding: 3,
+          boxSizing: "border-box", outlineOffset: 4,
+        }}>
+        {Array.from({ length: 10 }, (_, i) => {
+          const fill = clamp((pct - i * 10) / 10, 0, 1) * 100;
+          const seg = i >= 7 ? "#ef4444" : i >= 4 ? "#f59e0b" : "#22c55e";
           return (
-            <div key={i} style={{
-              width: 18, height: 14, borderRadius: 3,
-              background: filled ? seg : "rgba(255,255,255,0.07)",
-              boxShadow: filled ? `0 0 6px ${seg}88` : "none",
-              transition: "background 0.04s,box-shadow 0.04s",
-            }} />
+            <div key={i} style={{ flex: 1, minHeight: 0, borderRadius: 2, background: "#292b31",
+              overflow: "hidden", position: "relative", pointerEvents: "none" }}>
+              <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: fill + "%",
+                background: seg, boxShadow: fill ? `0 0 8px ${seg}88` : "none" }} />
+            </div>
           );
         })}
       </div>
-      <div style={{ color, fontSize: 11, fontWeight: "bold", minWidth: 28, textAlign: "center" }}>{pct}%</div>
+      <div style={{ color, fontSize: 14, fontWeight: "bold", minWidth: 38, textAlign: "center" }}>{pct}%</div>
+      <div style={{ fontSize: 9, textAlign: "center", lineHeight: 1.4, color: "#b7aa8d" }}>DRAG UP<br />RELEASE</div>
     </div>
   );
 }
@@ -539,7 +608,8 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.shot = null;
 
         this.shooting = false;
-        this.isDragging = false;
+        this.aimPointerId = null;
+        this.controlEpoch = 0;
         this.power = 0;
         this.winner = null;
         this.settleTime = 0;
@@ -561,20 +631,20 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.buildTable();
 
         this.pocketPositions = [
-          { x: this.left + 20, y: this.top + 20 },
-          { x: this.tX, y: this.top - 4 },
-          { x: this.right - 20, y: this.top + 20 },
-          { x: this.left + 20, y: this.bottom - 20 },
-          { x: this.tX, y: this.bottom + 4 },
-          { x: this.right - 20, y: this.bottom - 20 },
+          { x: this.left - CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK },
+          { x: this.tX, y: this.top - SIDE_POCKET_BACK },
+          { x: this.right + CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK },
+          { x: this.left - CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK },
+          { x: this.tX, y: this.bottom + SIDE_POCKET_BACK },
+          { x: this.right + CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK },
         ];
         const pg = this.add.graphics().setDepth(2);
         this.pocketPositions.forEach((p) => {
-          pg.fillStyle(0x1a0a00, 1); pg.fillCircle(p.x, p.y, 22);
-          pg.fillStyle(0x0a0a0a, 1); pg.fillCircle(p.x, p.y, 18);
-          pg.fillStyle(0x000000, 1); pg.fillCircle(p.x, p.y, 14);
-          pg.lineStyle(2, 0x5c2e10, 0.8); pg.strokeCircle(p.x, p.y, 21);
-          pg.lineStyle(1, 0x3d1c08, 0.5); pg.strokeCircle(p.x, p.y, 14);
+          pg.fillStyle(0x104f36, 1); pg.fillCircle(p.x, p.y, POCKET_RADIUS + 3);
+          pg.fillStyle(0x073324, 1); pg.fillCircle(p.x, p.y, POCKET_RADIUS);
+          pg.fillStyle(0x020807, 1); pg.fillCircle(p.x, p.y, POCKET_RADIUS - 3);
+          pg.fillStyle(0x000000, 1); pg.fillCircle(p.x, p.y, POCKET_RADIUS - 7);
+          pg.lineStyle(2, 0x27865b, 0.95); pg.strokeCircle(p.x, p.y, POCKET_RADIUS + 1);
         });
 
         this.cueBall = this.add.image(this.headX, this.tY, "cueball");
@@ -602,6 +672,8 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.input.on("pointerdown", this.onDown, this);
         this.input.on("pointermove", this.onMove, this);
         this.input.on("pointerup", this.onUp, this);
+        this.input.on("pointerupoutside", this.onAimCancel, this);
+        this.input.on("gameout", () => { this.aimPointerId = null; });
 
         this.startTurn(1, "Break! Player 1's turn");
       }
@@ -639,6 +711,36 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         felt.lineStyle(1, 0x177048, 0.12);
         for (let x = tX - tW / 2; x <= tX + tW / 2 + tH; x += 12) felt.lineBetween(x, tY - tH / 2, x - tH, tY + tH / 2);
 
+        // Six beveled cushion sections end at the recessed pocket mouths.
+        const rails = this.add.graphics().setDepth(1);
+        const polygon = (points, color) => {
+          rails.fillStyle(color, 1);
+          rails.beginPath();
+          rails.moveTo(points[0][0], points[0][1]);
+          for (const p of points.slice(1)) rails.lineTo(p[0], p[1]);
+          rails.closePath();
+          rails.fillPath();
+        };
+        const horizontal = (a, b, y, outward) => {
+          polygon([[a,y],[b,y],[b+10,y+outward*18],[a-10,y+outward*18]],0x116b49);
+          polygon([[a,y],[b,y],[b+5,y+outward*7],[a-5,y+outward*7]],0x075239);
+          rails.lineStyle(1, 0x368f64, 0.8);
+          rails.lineBetween(a-10,y+outward*18,b+10,y+outward*18);
+        };
+        const vertical = (a, b, x, outward) => {
+          polygon([[x,a],[x,b],[x+outward*18,b+10],[x+outward*18,a-10]],0x116b49);
+          polygon([[x,a],[x,b],[x+outward*7,b+5],[x+outward*7,a-5]],0x075239);
+          rails.lineStyle(1,0x368f64,0.8);
+          rails.lineBetween(x+outward*18,a-10,x+outward*18,b+10);
+        };
+        const l = this.left, r = this.right, t = this.top, b = this.bottom;
+        for (const [y, outward] of [[t,-1],[b,1]]) {
+          horizontal(l+26,tX-27,y,outward);
+          horizontal(tX+27,r-26,y,outward);
+        }
+        vertical(t+26,b-26,l,-1);
+        vertical(t+26,b-26,r,1);
+
         this.add.circle(tX, tY, 5, 0xffffff, 0.15).setDepth(1);
         const baulk = this.add.graphics().setDepth(1);
         baulk.lineStyle(1, 0xffffff, 0.12);
@@ -649,10 +751,10 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         const diamonds = this.add.graphics();
         diamonds.fillStyle(0xffd700, 0.7);
         [
-          { x: tX - tW / 4, y: tY - tH / 2 - 14 }, { x: tX + tW / 4, y: tY - tH / 2 - 14 },
-          { x: tX - tW / 4, y: tY + tH / 2 + 14 }, { x: tX + tW / 4, y: tY + tH / 2 + 14 },
-          { x: tX - tW / 2 - 14, y: tY - tH / 4 }, { x: tX - tW / 2 - 14, y: tY + tH / 4 },
-          { x: tX + tW / 2 + 14, y: tY - tH / 4 }, { x: tX + tW / 2 + 14, y: tY + tH / 4 },
+          { x: tX - tW / 4, y: tY - tH / 2 - 30 }, { x: tX + tW / 4, y: tY - tH / 2 - 30 },
+          { x: tX - tW / 4, y: tY + tH / 2 + 30 }, { x: tX + tW / 4, y: tY + tH / 2 + 30 },
+          { x: tX - tW / 2 - 30, y: tY - tH / 4 }, { x: tX - tW / 2 - 30, y: tY + tH / 4 },
+          { x: tX + tW / 2 + 30, y: tY - tH / 4 }, { x: tX + tW / 2 + 30, y: tY + tH / 4 },
         ].forEach((d) => {
           diamonds.fillTriangle(d.x, d.y - 5, d.x - 3.5, d.y, d.x, d.y + 5);
           diamonds.fillTriangle(d.x, d.y - 5, d.x + 3.5, d.y, d.x, d.y + 5);
@@ -679,7 +781,9 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.currentPlayer = next;
         this.placing = !!opts.ballInHand;
         this.placeZone = opts.zone || null;
-        this.isDragging = false;
+        this.aimPointerId = null;
+        this.power = 0;
+        this.controlEpoch += 1;
         this.aimGfx.clear(); this.cueGfx.clear();
 
         if (this.placing) {
@@ -687,14 +791,16 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           const spot = this.findSpot(live ? this.cueBall.x : this.headX, live ? this.cueBall.y : this.tY);
           this.resetBall(this.cueBall, spot.x, spot.y);
           this.drawPlaceRing(true);
+        } else {
+          this.defaultAim();
         }
-        this.pushUi({ turn: next, ballsMoving: false, placing: this.placing, power: 0, message });
+        this.pushUi({ turn: next, ballsMoving: false, placing: this.placing, power: 0, controlEpoch: this.controlEpoch, message });
         this.startClock();
       }
 
       timeoutTurn() {
         if (this.shooting || this.cueAnimating || this.winner) return;
-        this.isDragging = false;
+        this.aimPointerId = null;
         if (this.placing) {
           const spot = this.findSpot(this.cueBall.x, this.cueBall.y);
           this.resetBall(this.cueBall, spot.x, spot.y);
@@ -715,7 +821,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         const m = R + 2;
         if (x < this.left + m || x > this.right - m || y < this.top + m || y > this.bottom - m) return false;
         if (zone && x > zone.maxX) return false;
-        if (this.pocketPositions.some((p) => Phaser.Math.Distance.Between(x, y, p.x, p.y) < 30)) return false;
+        if (this.pocketPositions.some((p) => Phaser.Math.Distance.Between(x, y, p.x, p.y) < POCKET_CAPTURE_RADIUS + 1)) return false;
         return ![this.cueBall, ...this.balls].some(
           (b) => b !== ignore && b.active && Phaser.Math.Distance.Between(b.x, b.y, x, y) < SIZE
         );
@@ -746,58 +852,87 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.drawPlaceRing(this.isSpotValid(x, y));
       }
 
-      // ── Input (Phaser pointers cover mouse and touch) ─────────────────────
+      // ── Separate aim and shot controls ──────────────────────────────────
+      canAim() {
+        return !this.winner && !this.shooting && !this.cueAnimating && this.cueBall.active;
+      }
+
+      defaultAim() {
+        const dx = (this.isBreakShot ? this.footX : this.tX) - this.cueBall.x;
+        const dy = this.tY - this.cueBall.y;
+        this.aimAngle = Math.atan2(dy, dx);
+        this.drawAim(this.aimAngle);
+      }
+
       onDown(ptr) {
-        if (this.winner || this.shooting || this.cueAnimating) return;
+        if (!this.canAim()) return;
         if (this.placing) { this.movePlace(ptr); return; }
-        this.isDragging = true;
-        this.aimAngle = null;
+        if (this.aimPointerId !== null) return;
+        this.aimPointerId = ptr.id;
+        this.readAim(ptr);
       }
 
       onMove(ptr) {
-        if (this.winner || this.shooting || this.cueAnimating) return;
+        if (!this.canAim()) return;
         if (this.placing) {
           if (ptr.isDown || !ptr.wasTouch) this.movePlace(ptr);
           return;
         }
-        if (!this.isDragging) return;
-        if (!this.readAim(ptr)) return;
-        setUi((s) => ({ ...s, power: Math.round(this.power) }));
-        this.drawAim(this.aimAngle);
+        if (this.aimPointerId !== ptr.id) return;
+        this.readAim(ptr);
       }
 
-      // Aim = direction from pointer to cue ball. Inside a small dead zone the last
-      // angle is kept, so the cue can't flip or jitter as the pointer nears the ball.
+      // Drag behind the cue ball to point the cue in the desired direction.
+      // The board pointer has no authority to change power or launch a shot.
       readAim(ptr) {
         const dx = this.cueBall.x - ptr.x, dy = this.cueBall.y - ptr.y;
-        const dist = Math.hypot(dx, dy);
-        if (dist >= AIM_DEAD) this.aimAngle = Math.atan2(dy, dx);
-        if (this.aimAngle === null) return false;
-        this.power = Math.min(Math.max(0, dist - AIM_DEAD) / POWER_DIST, 1) * 100;
-        return true;
+        if (Math.hypot(dx, dy) >= AIM_DEAD) this.aimAngle = Math.atan2(dy, dx);
+        if (this.aimAngle !== null) this.drawAim(this.aimAngle);
       }
 
       onUp(ptr) {
-        if (this.winner || this.shooting || this.cueAnimating) return;
+        if (!this.canAim()) return;
         if (this.placing) {
           if (this.isSpotValid(this.cueBall.x, this.cueBall.y)) {
             this.placing = false;
-            this.aimGfx.clear();
-            this.pushUi({ placing: false, message: `Player ${this.currentPlayer} — aim and shoot` });
+            this.defaultAim();
+            this.pushUi({ placing: false, message: `Player ${this.currentPlayer} — aim, then use the power meter` });
           } else {
             setUi((s) => ({ ...s, message: "Can't place there — too close to a ball or pocket" }));
           }
           return;
         }
-        if (!this.isDragging) return;
-        this.isDragging = false;
-        this.aimGfx.clear();
-        if (!this.readAim(ptr) || this.power < 2) {
-          this.cueGfx.clear();
-          setUi((s) => ({ ...s, power: 0 }));
-          return;
-        }
+        if (this.aimPointerId !== ptr.id) return;
+        this.readAim(ptr);
+        this.aimPointerId = null;
+      }
 
+      onAimCancel(ptr) {
+        if (this.aimPointerId === ptr.id) this.aimPointerId = null;
+      }
+
+      canUsePower(epoch) {
+        return this.canAim() && !this.placing && this.clockRunning &&
+          this.aimAngle !== null && this.aimPointerId === null &&
+          epoch === this.controlEpoch && this.remainMs > Date.now() - this.lastTick;
+      }
+
+      setShotPower(power, epoch) {
+        if (!this.canUsePower(epoch)) return false;
+        this.power = clamp(power, 0, 100);
+        setUi((s) => ({ ...s, power: Math.round(this.power) }));
+        this.drawAim(this.aimAngle);
+        return true;
+      }
+
+      shootFromMeter(power, epoch) {
+        if (!this.canUsePower(epoch) || !Number.isFinite(power)) return false;
+        this.power = clamp(power, 0, 100);
+        if (this.power < MIN_POWER) {
+          this.setShotPower(0, epoch);
+          return false;
+        }
+        this.aimGfx.clear();
         this.cueAnimating = true;
         this.cueAnimT = 0;
         this.cueImpactDone = false;
@@ -806,9 +941,12 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           spd: shotSpeed(this.power, this.isBreakShot),
           cx: this.cueBall.x, cy: this.cueBall.y, spin: { ...spinRef.current },
         };
+        this.power = 0;
         this.clockRunning = false;
-        setUi((s) => ({ ...s, power: 0, message: "In motion…" }));
+        // Lock both UI controls immediately, including the short cue animation.
+        setUi((s) => ({ ...s, power: 0, ballsMoving: true, message: "In motion…" }));
         resetSpin();
+        return true;
       }
 
       drawAim(angle) {
@@ -846,7 +984,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       // ── Fixed-step planar billiards simulation ──────────────────────────
       checkPocket(b) {
         if (!b.active) return false;
-        if (!this.pocketPositions.some((p) => (b.x - p.x) ** 2 + (b.y - p.y) ** 2 < 22 ** 2)) return false;
+        if (!this.pocketPositions.some((p) => (b.x - p.x) ** 2 + (b.y - p.y) ** 2 < POCKET_CAPTURE_RADIUS ** 2)) return false;
         resetMotion(b);
         b.setActive(false).setVisible(false);
         playPocket();
@@ -1172,7 +1310,9 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10, width: "100%", maxWidth: 1260 }}>
-        <PowerMeter pct={ui.power} />
+        <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked}
+          onChange={(power) => sceneRef.current?.setShotPower(power, ui.controlEpoch)}
+          onRelease={(power) => sceneRef.current?.shootFromMeter(power, ui.controlEpoch)} />
 
         <div style={{ flex: "1 1 600px", minWidth: 0, maxWidth: 1000 }}>
           <div style={{ borderRadius: 14, overflow: "hidden", boxShadow: "0 0 50px rgba(0,0,0,0.8),0 0 16px rgba(232,201,122,0.07)", border: "2px solid rgba(232,201,122,0.15)" }}>
@@ -1187,8 +1327,8 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       </div>
 
       <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 20, color: "#4a4a5a", fontSize: 11, letterSpacing: 1 }}>
-        <span>🖱 DRAG from cue ball to aim · release to shoot</span>
-        <span>↔ DISTANCE = POWER</span>
+        <span>🖱 DRAG behind the cue ball to aim · release to lock</span>
+        <span>POWER: drag up the meter · release to shoot</span>
         <span>🎯 DRAG the spin dial: top = follow, bottom = draw</span>
         <span>✋ BALL IN HAND: drag the cue ball, release to place</span>
       </div>
