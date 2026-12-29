@@ -43,7 +43,13 @@ const STOP_VEL = 0.65;       // subpixel motion only
 const PHYSICS_DT = 1 / 480;
 const MAX_SHOT_SPEED = 1650;
 const MAX_BREAK_SPEED = 2350;
-const AIM_DEAD = 14;
+const AIM_DEAD = 30;          // ignore the area where a tiny drag can flip the cue
+const AIM_RESPONSE = 0.042;   // seconds; responsive, frame-rate independent smoothing
+const AIM_MAX_RATE = 10;      // radians per second; prevents sudden angle jumps
+const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+const angleDifference = (from, to) => wrapAngle(to - from);
+const CUE_LUNGE_TIME = 0.115;
+const CUE_FADE_TIME = 0.16;
 const MIN_POWER = 2;
 const POCKET_RADIUS = 22;
 const CORNER_POCKET_BACK = 3;
@@ -599,6 +605,9 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.footX = this.left + this.tW * 0.65;     // rack apex / foot spot
 
         this.aimAngle = null;
+        this.aimTarget = null;
+        this.aimSample = null;
+        this.aimAcquire = false;
 
         this.currentPlayer = 1;
         this.playerType = { 1: null, 2: null };
@@ -673,7 +682,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.input.on("pointermove", this.onMove, this);
         this.input.on("pointerup", this.onUp, this);
         this.input.on("pointerupoutside", this.onAimCancel, this);
-        this.input.on("gameout", () => { this.aimPointerId = null; });
+        this.input.on("gameout", () => this.finishAim());
 
         this.startTurn(1, "Break! Player 1's turn");
       }
@@ -781,7 +790,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.currentPlayer = next;
         this.placing = !!opts.ballInHand;
         this.placeZone = opts.zone || null;
-        this.aimPointerId = null;
+        this.finishAim();
         this.power = 0;
         this.controlEpoch += 1;
         this.aimGfx.clear(); this.cueGfx.clear();
@@ -861,6 +870,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         const dx = (this.isBreakShot ? this.footX : this.tX) - this.cueBall.x;
         const dy = this.tY - this.cueBall.y;
         this.aimAngle = Math.atan2(dy, dx);
+        this.aimTarget = this.aimAngle;
         this.drawAim(this.aimAngle);
       }
 
@@ -869,7 +879,11 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         if (this.placing) { this.movePlace(ptr); return; }
         if (this.aimPointerId !== null) return;
         this.aimPointerId = ptr.id;
-        this.readAim(ptr);
+        this.aimTarget = this.aimAngle;
+        // Grabbing the table or cue starts from the current angle; no jump.
+        const sample = this.aimPointerSample(ptr);
+        this.aimAcquire = sample.distance < AIM_DEAD;
+        this.aimSample = this.aimAcquire ? null : sample;
       }
 
       onMove(ptr) {
@@ -882,12 +896,61 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.readAim(ptr);
       }
 
-      // Drag behind the cue ball to point the cue in the desired direction.
-      // The board pointer has no authority to change power or launch a shot.
+      aimPointerSample(ptr) {
+        const x = this.cueBall.x - ptr.x, y = this.cueBall.y - ptr.y;
+        return { x, y, distance: Math.hypot(x, y), angle: Math.atan2(y, x) };
+      }
+
+      // Detect fast mouse motion that crosses the cue ball between pointer
+      // events (even if neither reported endpoint was inside the dead zone).
+      crossesAimDeadZone(a, b) {
+        const dx = b.x - a.x, dy = b.y - a.y;
+        const len2 = dx * dx + dy * dy;
+        if (len2 < 1e-8) return false;
+        const t = clamp(-(a.x * dx + a.y * dy) / len2, 0, 1);
+        return Math.hypot(a.x + dx * t, a.y + dy * t) < AIM_DEAD;
+      }
+
       readAim(ptr) {
-        const dx = this.cueBall.x - ptr.x, dy = this.cueBall.y - ptr.y;
-        if (Math.hypot(dx, dy) >= AIM_DEAD) this.aimAngle = Math.atan2(dy, dx);
-        if (this.aimAngle !== null) this.drawAim(this.aimAngle);
+        const next = this.aimPointerSample(ptr);
+        if (next.distance < AIM_DEAD) {
+          // Freeze rotation and re-anchor if the pointer comes close to centre.
+          this.aimSample = null;
+          this.aimTarget = this.aimAngle;
+          return;
+        }
+        if (this.aimAcquire) {
+          // Dragging outward from the white ball selects an initial direction.
+          // It still rotates smoothly rather than snapping on pointer movement.
+          this.aimTarget = next.angle;
+          this.aimAcquire = false;
+        } else if (this.aimSample && !this.crossesAimDeadZone(this.aimSample, next)) {
+          const delta = angleDifference(this.aimSample.angle, next.angle);
+          this.aimTarget = wrapAngle(this.aimTarget + delta);
+        } else {
+          this.aimTarget = this.aimAngle;
+        }
+        this.aimSample = next;
+      }
+
+      updateAim(dt) {
+        if (this.aimPointerId === null || this.aimTarget === null ||
+            !this.canAim() || this.placing) return;
+        const remaining = angleDifference(this.aimAngle, this.aimTarget);
+        if (Math.abs(remaining) < 1e-6) return;
+        const fraction = 1 - Math.exp(-dt / AIM_RESPONSE);
+        const step = Math.abs(remaining) < 0.0004 ? remaining :
+          clamp(remaining * fraction, -AIM_MAX_RATE * dt, AIM_MAX_RATE * dt);
+        this.aimAngle = wrapAngle(this.aimAngle + step);
+        this.drawAim(this.aimAngle);
+      }
+
+      finishAim() {
+        // Release locks the displayed angle, not a hidden or pending target.
+        this.aimPointerId = null;
+        this.aimTarget = this.aimAngle;
+        this.aimSample = null;
+        this.aimAcquire = false;
       }
 
       onUp(ptr) {
@@ -902,13 +965,11 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           }
           return;
         }
-        if (this.aimPointerId !== ptr.id) return;
-        this.readAim(ptr);
-        this.aimPointerId = null;
+        if (this.aimPointerId === ptr.id) this.finishAim();
       }
 
       onAimCancel(ptr) {
-        if (this.aimPointerId === ptr.id) this.aimPointerId = null;
+        if (!ptr || this.aimPointerId === ptr.id) this.finishAim();
       }
 
       canUsePower(epoch) {
@@ -1135,25 +1196,33 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           if (this.remainMs <= 0) { this.clockRunning = false; this.timeoutTurn(); }
         }
 
-        let launchedThisFrame = false;
+        const frameSeconds = Math.min(Math.max(frameDelta ?? dt, 0), 100) / 1000;
+        let simulationTime = frameSeconds;
+        this.updateAim(frameSeconds);
+
         if (this.cueAnimating) {
-          this.cueAnimT += Math.min(Math.max(frameDelta ?? dt, 0), 100) / 1000;
+          this.cueAnimT += frameSeconds;
           const { nx, ny, power, cx, cy } = this.cueAnimShot;
-          const LUNGE = 0.075, FADE = 0.14;
           this.cueGfx.clear(); this.aimGfx.clear();
           const base = 18 + power * 0.4;
-          if (this.cueAnimT < LUNGE) {
-            const p = this.cueAnimT / LUNGE;
-            this._drawCueRaw(cx, cy, nx, ny, base * (1 - p) + R * p, 1.0);
+          if (this.cueAnimT < CUE_LUNGE_TIME) {
+            const p = clamp(this.cueAnimT / CUE_LUNGE_TIME, 0, 1);
+            const stroke = p * p; // accelerate the cue into the strike
+            this._drawCueRaw(cx, cy, nx, ny, base + (R - base) * stroke, 1.0);
           } else {
             if (!this.cueImpactDone) {
               this.cueImpactDone = true;
               this.fireShot();
-              launchedThisFrame = true;
+              // Simulate the portion of this frame after tip contact, not
+              // the time before the cue actually hit the ball.
+              simulationTime = Math.min(frameSeconds, this.cueAnimT - CUE_LUNGE_TIME);
             }
-            const f = (this.cueAnimT - LUNGE) / FADE;
+            const f = (this.cueAnimT - CUE_LUNGE_TIME) / CUE_FADE_TIME;
             if (f < 1) {
-              this._drawCueRaw(cx, cy, nx, ny, R + 5 * f, 1.0 - f);
+              const follow = (3 + 10 * power / 100) * (1 - (1 - f) ** 2);
+              const travel = Math.max(0, (this.cueBall.x - cx) * nx + (this.cueBall.y - cy) * ny);
+              // A short forward follow-through, never pushing into a slow ball.
+              this._drawCueRaw(cx, cy, nx, ny, R - Math.min(follow, travel), 1.0 - f * f);
             } else {
               this.cueGfx.clear();
               this.cueAnimating = false;
@@ -1161,10 +1230,10 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           }
         }
 
-        if (!this.shooting || launchedThisFrame) return;
+        if (!this.shooting) return;
         // Limit catch-up after a sleeping tab; normal rendering at any frame
         // rate drives the same 480 physics steps per simulated second.
-        this.simAccumulator += Math.min(Math.max(frameDelta ?? dt, 0), 100) / 1000;
+        this.simAccumulator += simulationTime;
         while (this.shooting && this.simAccumulator + 1e-10 >= PHYSICS_DT) {
           this.simAccumulator -= PHYSICS_DT;
           this.physicsStep(PHYSICS_DT);
@@ -1360,7 +1429,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       </div>
 
       <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 20, color: "#4a4a5a", fontSize: 11, letterSpacing: 1 }}>
-        <span>🖱 DRAG behind the cue ball to aim · release to lock</span>
+        <span>🖱 HOLD and drag around the white ball to aim · release to lock</span>
         <span>POWER: drag up the meter · release to shoot</span>
         <span>🎯 DRAG the spin dial: top = follow, bottom = draw</span>
         <span>✋ BALL IN HAND: drag the cue ball, release to place</span>
