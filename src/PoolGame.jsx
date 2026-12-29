@@ -54,9 +54,13 @@ const MIN_POWER = 2;
 const POCKET_RADIUS = 22;
 const CORNER_POCKET_BACK = 3;
 const SIDE_POCKET_BACK = 10;
-// The mouth includes the lip of the opening, so the ball can drop at the
-// cushion line even when the pocket centre is recessed into the rail.
-const POCKET_CAPTURE_RADIUS = 30;
+// Pocketing requires a ball actually crossing an open cushion mouth.
+// These are ball-centre clearances; the visual opening has radius 19.
+const POCKET_DROP_RADIUS = POCKET_RADIUS - 3;
+const SIDE_MOUTH_HALF = 14;
+const CORNER_MOUTH = 36; // angled path through a corner jaw
+const POCKET_PLACEMENT_CLEARANCE = 31;
+const POCKET_DROP_TIME = 0.13;
 const BALL_GAP = 2 * R + 0.6;
 const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
 const shotSpeed = (power, isBreak) =>
@@ -623,6 +627,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.winner = null;
         this.settleTime = 0;
         this.simAccumulator = 0;
+        this.pocketDrops = [];
 
         this.placing = false;
         this.placeZone = null;
@@ -640,12 +645,12 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.buildTable();
 
         this.pocketPositions = [
-          { x: this.left - CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK },
-          { x: this.tX, y: this.top - SIDE_POCKET_BACK },
-          { x: this.right + CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK },
-          { x: this.left - CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK },
-          { x: this.tX, y: this.bottom + SIDE_POCKET_BACK },
-          { x: this.right + CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK },
+          { x: this.left - CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK, sx: -1, sy: -1 },
+          { x: this.tX, y: this.top - SIDE_POCKET_BACK, sx: 0, sy: -1 },
+          { x: this.right + CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK, sx: 1, sy: -1 },
+          { x: this.left - CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK, sx: -1, sy: 1 },
+          { x: this.tX, y: this.bottom + SIDE_POCKET_BACK, sx: 0, sy: 1 },
+          { x: this.right + CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK, sx: 1, sy: 1 },
         ];
         const pg = this.add.graphics().setDepth(2);
         this.pocketPositions.forEach((p) => {
@@ -694,7 +699,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
 
       resetBall(b, x, y) {
         resetMotion(b);
-        b.setPosition(x, y).setActive(true).setVisible(true);
+        b.setPosition(x, y).setScale(1).setAlpha(1).setActive(true).setVisible(true);
       }
 
       buildTable() {
@@ -830,7 +835,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         const m = R + 2;
         if (x < this.left + m || x > this.right - m || y < this.top + m || y > this.bottom - m) return false;
         if (zone && x > zone.maxX) return false;
-        if (this.pocketPositions.some((p) => Phaser.Math.Distance.Between(x, y, p.x, p.y) < POCKET_CAPTURE_RADIUS + 1)) return false;
+        if (this.pocketPositions.some((p) => Phaser.Math.Distance.Between(x, y, p.x, p.y) < POCKET_PLACEMENT_CLEARANCE)) return false;
         return ![this.cueBall, ...this.balls].some(
           (b) => b !== ignore && b.active && Phaser.Math.Distance.Between(b.x, b.y, x, y) < SIZE
         );
@@ -1033,7 +1038,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           distance = Math.min(distance, this.rayEntry(cx, cy, nx, ny, b.x, b.y, 2 * R));
         }
         for (const pocket of this.pocketPositions) {
-          distance = Math.min(distance, this.rayEntry(cx, cy, nx, ny, pocket.x, pocket.y, POCKET_CAPTURE_RADIUS));
+          distance = Math.min(distance, this.rayEntry(cx, cy, nx, ny, pocket.x, pocket.y, POCKET_DROP_RADIUS));
         }
         return Math.max(0, distance);
       }
@@ -1076,18 +1081,72 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       }
 
       // ── Fixed-step planar billiards simulation ──────────────────────────
+      pocketEntry(b) {
+        if (!b.active) return null;
+        // A ball safely on the felt is never pocketed by proximity alone.
+        const left = b.x < this.left + R, right = b.x > this.right - R;
+        const top = b.y < this.top + R, bottom = b.y > this.bottom - R;
+        if (!left && !right && !top && !bottom) return null;
+        const speed = Math.hypot(b.vx, b.vy);
+        if (speed <= STOP_VEL) return null;
+        const nx = b.vx / speed, ny = b.vy / speed;
+
+        for (const p of this.pocketPositions) {
+          const crossX = (p.sx === -1 && left && b.vx < 0) ||
+            (p.sx === 1 && right && b.vx > 0);
+          const crossY = (p.sy === -1 && top && b.vy < 0) ||
+            (p.sy === 1 && bottom && b.vy > 0);
+          let open = false;
+          if (p.sx === 0) {
+            open = crossY && Math.abs(b.x - p.x) <= SIDE_MOUTH_HALF;
+          } else {
+            const nearX = p.sx === -1 ? b.x <= this.left + CORNER_MOUTH : b.x >= this.right - CORNER_MOUTH;
+            const nearY = p.sy === -1 ? b.y <= this.top + CORNER_MOUTH : b.y >= this.bottom - CORNER_MOUTH;
+            open = (crossX && nearY) || (crossY && nearX);
+          }
+          // A grazing ball headed along or away from the opening rebounds
+          // from the rail instead of being swallowed by an invisible radius.
+          if (open && Number.isFinite(this.rayEntry(b.x, b.y, nx, ny, p.x, p.y, POCKET_DROP_RADIUS))) return p;
+        }
+        return null;
+      }
+
       checkPocket(b) {
-        if (!b.active) return false;
-        if (!this.pocketPositions.some((p) => (b.x - p.x) ** 2 + (b.y - p.y) ** 2 < POCKET_CAPTURE_RADIUS ** 2)) return false;
+        const pocket = this.pocketEntry(b);
+        if (!pocket) return false;
+        const speed = Math.hypot(b.vx, b.vy);
+        const distance = Math.hypot(pocket.x - b.x, pocket.y - b.y);
+        this.pocketDrops.push({
+          ball: b, x: b.x, y: b.y, pocket, elapsed: 0,
+          rollTime: clamp(distance / Math.max(80, speed), 0.055, 0.20), sounded: false,
+        });
+        // Remove it from collision physics at the mouth but keep it visible.
+        // It rolls to the hole, then shrinks and fades as it falls.
         resetMotion(b);
-        b.setActive(false).setVisible(false);
-        playPocket();
+        b.setActive(false);
         if (b.num === 0) this.shot.cuePotted = true;
         else {
           this.pottedAll.push(b.num);
           this.shot.potted.push(b.num);
         }
         return true;
+      }
+
+      stepPocketDrops(dt) {
+        for (let i = this.pocketDrops.length - 1; i >= 0; i--) {
+          const d = this.pocketDrops[i], b = d.ball;
+          d.elapsed += dt;
+          const roll = clamp(d.elapsed / d.rollTime, 0, 1);
+          b.setPosition(d.x + (d.pocket.x - d.x) * roll, d.y + (d.pocket.y - d.y) * roll);
+          if (roll < 1) continue; // stay full-sized and visible until inside
+          if (!d.sounded) { d.sounded = true; playPocket(); }
+          const fall = clamp((d.elapsed - d.rollTime) / POCKET_DROP_TIME, 0, 1);
+          b.setScale(1 - 0.95 * fall).setAlpha(1 - fall * fall);
+          if (fall >= 1) {
+            b.setVisible(false);
+            this.pocketDrops.splice(i, 1);
+          }
+        }
       }
 
       constrainBall(b) {
@@ -1107,10 +1166,10 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           if (this.shot.contact) this.shot.railAfter = true;
           if (hit > 60) playWallBounce();
         }
-        this.checkPocket(b);
       }
 
       physicsStep(dt) {
+        this.stepPocketDrops(dt);
         const balls = [this.cueBall, ...this.balls].filter((b) => b.active);
         for (const b of balls) {
           stepCloth(b, dt * 0.5);
@@ -1140,7 +1199,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           }
           for (const b of balls) this.constrainBall(b);
         }
-        const stopped = balls.every((b) => !b.active || isResting(b));
+        const stopped = this.pocketDrops.length === 0 && balls.every((b) => !b.active || isResting(b));
         this.settleTime = stopped ? this.settleTime + dt : 0;
         if (this.settleTime >= 0.15) {
           this.shooting = false;
