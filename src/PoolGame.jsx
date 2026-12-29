@@ -949,18 +949,51 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         return true;
       }
 
+      // Ray/circle intersection: distance the cue-ball centre can travel before
+      // touching a ball, or reaching a pocket's capture area.
+      rayEntry(cx, cy, nx, ny, x, y, radius) {
+        const dx = x - cx, dy = y - cy;
+        const along = dx * nx + dy * ny;
+        if (along <= 0) return Infinity;
+        const across = dx * ny - dy * nx;
+        if (Math.abs(across) > radius) return Infinity;
+        return Math.max(0, along - Math.sqrt(Math.max(0, radius * radius - across * across)));
+      }
+
+      aimDistance(cx, cy, nx, ny) {
+        // Stop at the first cushion the centre of the cue ball will reach.
+        const eps = 1e-8;
+        let distance = Math.min(
+          nx > eps ? (this.right - R - cx) / nx : nx < -eps ? (this.left + R - cx) / nx : Infinity,
+          ny > eps ? (this.bottom - R - cy) / ny : ny < -eps ? (this.top + R - cy) / ny : Infinity
+        );
+        for (const b of this.balls) {
+          if (!b.active) continue;
+          distance = Math.min(distance, this.rayEntry(cx, cy, nx, ny, b.x, b.y, 2 * R));
+        }
+        for (const pocket of this.pocketPositions) {
+          distance = Math.min(distance, this.rayEntry(cx, cy, nx, ny, pocket.x, pocket.y, POCKET_CAPTURE_RADIUS));
+        }
+        return Math.max(0, distance);
+      }
+
       drawAim(angle) {
         this.aimGfx.clear(); this.cueGfx.clear();
         const cx = this.cueBall.x, cy = this.cueBall.y;
         const nx = Math.cos(angle), ny = Math.sin(angle);
+        const distance = this.aimDistance(cx, cy, nx, ny);
+        const lineEnd = Math.max(0, distance - R);
 
-        this.aimGfx.lineStyle(1.5, 0xffffff, 0.4);
-        for (let i = 1; i < 14; i++) {
-          const s = 18 + i * 22, e = s + 13;
+        // Dashes run up to the contact marker, however far away it is.
+        this.aimGfx.lineStyle(1.8, 0xffffff, 0.48);
+        for (let s = R + 5; s < lineEnd; s += 21) {
+          const e = Math.min(s + 13, lineEnd);
           this.aimGfx.lineBetween(cx + nx * s, cy + ny * s, cx + nx * e, cy + ny * e);
         }
-        this.aimGfx.lineStyle(1.5, 0xffffff, 0.25);
-        this.aimGfx.strokeCircle(cx + nx * 300, cy + ny * 300, R);
+        if (distance > 1) {
+          this.aimGfx.lineStyle(1.5, 0xffffff, 0.45);
+          this.aimGfx.strokeCircle(cx + nx * distance, cy + ny * distance, R);
+        }
         this.aimGfx.lineStyle(1.5, 0xffffff, 0.6);
         this.aimGfx.strokeCircle(cx, cy, SIZE / 2 + 3);
         this._drawCueRaw(cx, cy, nx, ny, 18 + this.power * 0.4, 1.0);
