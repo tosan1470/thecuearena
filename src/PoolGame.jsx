@@ -27,13 +27,13 @@ const R = SIZE / 2 - 2; // ball radius used by physics
 const groupOf = (n) => (n === 8 ? "eight" : n <= 7 ? "solids" : "stripes");
 
 // Physics / control tuning
-const MAX_SHOT_SPEED = 1500; // px/s at 100% power for ordinary shots
-const MAX_BREAK_SPEED = 1870; // stronger opening break only
-const NORMAL_BALL_MAX_SPEED = 1550;
-const BREAK_BALL_MAX_SPEED = 1920;
-const ROLL_DECEL_FAST = 240; // px/s² at stroke speed; keeps break travel controlled
-const ROLL_DECEL_SLOW = 65;  // px/s² near rest; avoids an abrupt stop
-const ROLL_BLEND_SPEED = 300; // blend between slow roll and fast cloth resistance
+const MAX_SHOT_SPEED = 1650; // px/s at 100% power for ordinary shots
+const MAX_BREAK_SPEED = 2050; // stronger opening break only
+const NORMAL_BALL_MAX_SPEED = 1700;
+const BREAK_BALL_MAX_SPEED = 2100;
+const ROLL_DECEL_FAST = 290; // px/s² at stroke speed; keeps break travel controlled
+const ROLL_DECEL_SLOW = 75;  // px/s² near rest; avoids an abrupt stop
+const ROLL_BLEND_SPEED = 285; // blend between slow roll and fast cloth resistance
 const STOP_VEL = 2;          // snap only when motion is effectively invisible
 const AIM_DEAD = 14;         // px around the cue ball where the aim angle is frozen
 const POWER_DIST = 200;      // px of pull-back (beyond the dead zone) for 100% power
