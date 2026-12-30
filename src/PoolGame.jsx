@@ -150,8 +150,8 @@ function resolveSeat(match, userId) {
 function makeUi(match) {
   return {
     turn: 1,
-    p1: { name: match?.player1Name || "Player 1", score: 0, potted: [], type: null },
-    p2: { name: match?.player2Name || "Player 2", score: 0, potted: [], type: null },
+    p1: { name: match?.player1Name || "Player 1", score: 0, potted: [], rackPotted: [], type: null },
+    p2: { name: match?.player2Name || "Player 2", score: 0, potted: [], rackPotted: [], type: null },
     neutral: [],
     message: "Break! Player 1's turn",
     power: 0,
@@ -335,30 +335,25 @@ function PlayerPanel({ player, data, isActive, timeLeft, timerRunning }) {
       </div>
       <div title={data.name} style={{ color: isActive ? "#4ade80" : "#d9cfba", fontWeight: "bold",
         fontSize: 13, maxWidth: "100%", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{data.name}</div>
-      <div style={{ color: "#a09a89", fontSize: 10, lineHeight: 1.25 }}>{data.type || "unassigned"} · {data.score} potted</div>
+      <div style={{ color: "#a09a89", fontSize: 10, lineHeight: 1.25 }}>{data.type || "unassigned"} · {(data.rackPotted ?? data.potted).length} potted</div>
     </div>
   );
 }
 
-function PottedRack({ items }) {
-  const ownerColor = { 0: "#888", 1: "#e06010", 2: "#1a4fcc" };
+function PottedRack({ player, items }) {
+  const accent = player === 1 ? "#e06010" : "#1a4fcc";
   return (
-    <div style={{
-      display: "flex", flexDirection: "column", alignItems: "center", gap: 5,
-      background: "rgba(0,0,0,0.55)", border: "1px solid rgba(255,255,255,0.1)",
-      borderRadius: 12, padding: "10px 7px", minHeight: 200, minWidth: 44,
+    <div aria-label={`Player ${player} potted balls`} style={{
+      display: "flex", flexDirection: "column", alignItems: "center", gap: 7,
+      background: "rgba(0,0,0,0.55)", border: `1px solid ${accent}44`,
+      borderRadius: 10, padding: "9px 5px", width: 70, minHeight: 104, boxSizing: "border-box",
     }}>
-      <div style={{ color: "#555", fontSize: 9, letterSpacing: 1, marginBottom: 4, writingMode: "vertical-rl", transform: "rotate(180deg)" }}>POTTED</div>
-      {items.length === 0 && <div style={{ color: "#333", fontSize: 10 }}>—</div>}
-      {items.map((it) => (
-        <div key={it.n} style={{ position: "relative" }}>
-          <BallIcon num={it.n} size={28} />
-          <div style={{
-            position: "absolute", top: -2, right: -2, width: 9, height: 9, borderRadius: "50%",
-            background: ownerColor[it.owner], border: "1px solid #fff",
-          }} />
+      <div style={{ color: "#c8b98f", fontSize: 9, fontWeight: "bold", letterSpacing: 0.45, whiteSpace: "nowrap" }}>P{player} POTTED</div>
+      {items.length === 0 ? <div style={{ color: "#686050", fontSize: 13, marginTop: 6 }}>—</div> : (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 24px)", gap: 4, justifyContent: "center" }}>
+          {items.map((n) => <BallIcon key={n} num={n} size={24} />)}
         </div>
-      ))}
+      )}
     </div>
   );
 }
@@ -652,6 +647,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.currentPlayer = 1;
         this.playerType = { 1: null, 2: null };
         this.pottedAll = [];
+        this.pottedBy = new Map(); // remembers the shooter while the table is open
         this.shotLog = [];
         this.isBreakShot = true;
         this.shot = null;
@@ -1163,6 +1159,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         if (b.num === 0) this.shot.cuePotted = true;
         else {
           this.pottedAll.push(b.num);
+          this.pottedBy.set(b.num, this.currentPlayer);
           this.shot.potted.push(b.num);
         }
         return true;
@@ -1348,6 +1345,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           respot8 = true;
           s.potted = s.potted.filter((n) => n !== 8);
           this.pottedAll = this.pottedAll.filter((n) => n !== 8);
+          this.pottedBy.delete(8);
         }
 
         let foul = null;
@@ -1412,10 +1410,20 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         };
         const neutral = this.playerType[1] ? this.pottedAll.filter((n) => n === 8) : [...this.pottedAll];
         const p1 = own(1), p2 = own(2);
+        // Once groups are assigned, show solids/stripes on their owner's side.
+        // On an open table, display each ball on the side of the shooter.
+        const racks = { 1: [], 2: [] };
+        for (const n of this.pottedAll) {
+          const group = groupOf(n);
+          const owner = this.playerType[1] === group ? 1 :
+            this.playerType[2] === group ? 2 : this.pottedBy.get(n);
+          if (owner === 1 || owner === 2) racks[owner].push(n);
+        }
+        racks[1].sort((a,b) => a-b); racks[2].sort((a,b) => a-b);
         setUi((s) => ({
           ...s,
-          p1: { ...s.p1, score: p1.length, potted: p1, type: this.playerType[1] },
-          p2: { ...s.p2, score: p2.length, potted: p2, type: this.playerType[2] },
+          p1: { ...s.p1, score: p1.length, potted: p1, rackPotted: racks[1], type: this.playerType[1] },
+          p2: { ...s.p2, score: p2.length, potted: p2, rackPotted: racks[2], type: this.playerType[2] },
           neutral,
         }));
       }
@@ -1474,11 +1482,6 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
   };
 
   // ── Render ────────────────────────────────────────────────────────────────
-  const rack = [
-    ...ui.p1.potted.map((n) => ({ n, owner: 1 })),
-    ...ui.p2.potted.map((n) => ({ n, owner: 2 })),
-    ...ui.neutral.map((n) => ({ n, owner: 0 })),
-  ].sort((a, b) => a.n - b.n);
   const timerRunning = !ui.winner && !ui.ballsMoving;
   const spinLocked = ui.ballsMoving || !!ui.winner || ui.placing;
 
@@ -1507,9 +1510,12 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10, width: "100%", maxWidth: 1260 }}>
-        <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked}
-          onChange={(power) => sceneRef.current?.setShotPower(power, ui.controlEpoch)}
-          onRelease={(power) => sceneRef.current?.shootFromMeter(power, ui.controlEpoch)} />
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+          <PottedRack player={1} items={ui.p1.rackPotted} />
+          <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked}
+            onChange={(power) => sceneRef.current?.setShotPower(power, ui.controlEpoch)}
+            onRelease={(power) => sceneRef.current?.shootFromMeter(power, ui.controlEpoch)} />
+        </div>
 
         <div style={{ flex: "1 1 600px", minWidth: 0, maxWidth: 1000 }}>
           <div style={{ borderRadius: 14, overflow: "hidden", boxShadow: "0 0 50px rgba(0,0,0,0.8),0 0 16px rgba(232,201,122,0.07)", border: "2px solid rgba(232,201,122,0.15)" }}>
@@ -1517,8 +1523,8 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           </div>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <PottedRack items={rack} />
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
+          <PottedRack player={2} items={ui.p2.rackPotted} />
           <SpinIndicator spin={spin} onChange={setSpin} disabled={spinLocked} />
         </div>
       </div>
