@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import Phaser from "phaser";
+import logo from "./assets/logo.png";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const BALL_DEF = [
@@ -293,15 +294,16 @@ function BallIcon({ num, size = 22 }) {
 }
 
 function TimerRing({ seconds, isActive }) {
-  const r = 22, c = 24;
+  const r = 46, c = 50;
   const circ = 2 * Math.PI * r;
-  const pct = seconds / TURN_SECONDS;
+  const pct = clamp(seconds / TURN_SECONDS, 0, 1);
   const color = seconds <= 8 ? "#ef4444" : seconds <= 15 ? "#f59e0b" : "#4ade80";
   return (
-    <svg width={48} height={48} style={{ position: "absolute", top: -3, left: -3, pointerEvents: "none" }}>
-      <circle cx={c} cy={c} r={r} fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth={3} />
+    <svg viewBox="0 0 100 100" width="100%" height="100%"
+      aria-hidden="true" style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
+      <circle cx={c} cy={c} r={r} fill="none" stroke="rgba(232,201,122,0.22)" strokeWidth={3} />
       {isActive && (
-        <circle cx={c} cy={c} r={r} fill="none" stroke={color} strokeWidth={3}
+        <circle cx={c} cy={c} r={r} fill="none" stroke={color} strokeWidth={4}
           strokeDasharray={`${circ * pct} ${circ}`} strokeLinecap="round"
           transform={`rotate(-90 ${c} ${c})`}
           style={{ transition: "stroke-dasharray 0.9s linear,stroke 0.3s" }} />
@@ -314,33 +316,26 @@ function PlayerPanel({ player, data, isActive, timeLeft, timerRunning }) {
   const accent = player === 1 ? "#e06010" : "#1a4fcc";
   const tColor = timeLeft <= 8 ? "#ef4444" : timeLeft <= 15 ? "#f59e0b" : "#4ade80";
   return (
-    <div style={{
-      display: "flex", alignItems: "center", gap: 12,
-      background: isActive ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.35)",
-      border: `2px solid ${isActive ? "#4ade80" : "rgba(255,255,255,0.1)"}`,
-      borderRadius: 14, padding: "8px 14px", transition: "all 0.3s", minWidth: 210,
-    }}>
-      <div style={{ position: "relative", width: 42, height: 42, flexShrink: 0 }}>
-        <div style={{
-          width: 42, height: 42, borderRadius: "50%",
-          background: `linear-gradient(135deg,${accent},${accent}88)`,
-          display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20,
-          border: `2px solid ${isActive ? "#4ade80" : "rgba(255,255,255,0.2)"}`,
-        }}>
-          {player === 1 ? "🧑" : "👤"}
-        </div>
+    <div style={{ display: "flex", flexDirection: "column", alignItems: "center",
+      gap: 4, width: "100%", minWidth: 0, textAlign: "center" }}>
+      <div style={{
+        position: "relative", width: "clamp(64px, 8vw, 82px)", aspectRatio: "1 / 1",
+        borderRadius: "50%", flexShrink: 0,
+        background: `radial-gradient(circle at 42% 25%,${accent}88,#151720 72%)`,
+        border: `1px solid ${isActive ? "#4ade80" : "#564b34"}`,
+        boxShadow: isActive ? "0 0 16px rgba(74,222,128,0.22)" : "0 4px 12px #0006",
+        display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center",
+        boxSizing: "border-box", gap: 1, transition: "border-color 0.3s,box-shadow 0.3s",
+      }}>
+        <div style={{ fontSize: 19, lineHeight: 1.1 }} aria-hidden="true">{player === 1 ? "🧑" : "👤"}</div>
+        <div style={{ fontSize: 21, fontWeight: "bold", lineHeight: 1, color: isActive ? tColor : "#80785e",
+          fontVariantNumeric: "tabular-nums" }}>{isActive ? timeLeft : "—"}</div>
+        {isActive && <div style={{ color: "#c9c4b5", fontSize: 8, lineHeight: 1, letterSpacing: 0.6 }}>SEC</div>}
         <TimerRing seconds={timeLeft} isActive={isActive && timerRunning} />
       </div>
-      <div style={{ flex: 1 }}>
-        <div style={{ color: isActive ? "#4ade80" : "#ccc", fontWeight: "bold", fontSize: 13, letterSpacing: 1 }}>{data.name}</div>
-        <div style={{ color: "#888", fontSize: 11 }}>{data.type || "unassigned"} · {data.score} potted</div>
-      </div>
-      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", minWidth: 38 }}>
-        <div style={{ fontSize: 22, fontWeight: "bold", lineHeight: 1, color: isActive ? tColor : "rgba(255,255,255,0.2)", transition: "color 0.3s" }}>
-          {isActive ? timeLeft : "—"}
-        </div>
-        {isActive && <div style={{ fontSize: 9, color: "#555", letterSpacing: 1 }}>SEC</div>}
-      </div>
+      <div title={data.name} style={{ color: isActive ? "#4ade80" : "#d9cfba", fontWeight: "bold",
+        fontSize: 13, maxWidth: "100%", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{data.name}</div>
+      <div style={{ color: "#a09a89", fontSize: 10, lineHeight: 1.25 }}>{data.type || "unassigned"} · {data.score} potted</div>
     </div>
   );
 }
@@ -1493,18 +1488,18 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
       fontFamily: "'Georgia','Times New Roman',serif", userSelect: "none", padding: 16,
     }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12 }}>
-        <span style={{ fontSize: "1.5rem" }}>🎱</span>
-        <h1 style={{ margin: 0, fontSize: "1.6rem", letterSpacing: 4, color: "#e8c97a", textTransform: "uppercase", textShadow: "0 0 18px rgba(232,201,122,0.5)" }}>
-          TheCueArena
-        </h1>
-        <span style={{ fontSize: "1.5rem" }}>🎱</span>
-      </div>
-
-      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 14, marginBottom: 10, width: "100%", maxWidth: 1100, justifyContent: "space-between" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(66px, 1fr) minmax(92px, 4fr) minmax(66px, 1fr)",
+        alignItems: "center", gap: "clamp(6px, 2vw, 20px)", marginBottom: 12,
+        width: "100%", maxWidth: 1100 }}>
         <PlayerPanel player={1} data={ui.p1} isActive={ui.turn === 1 && !ui.winner} timeLeft={ui.turn === 1 ? ui.time : TURN_SECONDS} timerRunning={timerRunning} />
-        <div style={{ flex: "1 1 220px", textAlign: "center" }}>
-          <div style={{ background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.12)", borderRadius: 10, padding: "8px 16px", color: ui.winner ? "#fbbf24" : "#e2e8f0", fontSize: 13 }}>
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 8, minWidth: 0, textAlign: "center" }}>
+          <h1 style={{ margin: 0, lineHeight: 0 }}>
+            <img src={logo} alt="thecuearena" style={{ width: "clamp(58px, 8vw, 76px)", height: "auto",
+              display: "block", objectFit: "contain", filter: "drop-shadow(0 0 8px rgba(212,175,55,0.25))" }} />
+          </h1>
+          <div style={{ background: "rgba(255,255,255,0.04)", border: "1px solid rgba(232,201,122,0.17)",
+            borderRadius: 8, padding: "7px 12px", color: ui.winner ? "#fbbf24" : "#e2e8f0",
+            fontSize: 13, width: "100%", boxSizing: "border-box", overflowWrap: "anywhere" }}>
             {ui.message}
           </div>
         </div>
