@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import Phaser from "phaser";
 import logo from "./assets/logo.png";
+import { TURN_SECONDS, SIZE, R, groupOf, PX_PER_METRE, GRAVITY, SLIDE_DECEL, ROLL_DECEL, BALL_RESTITUTION, BALL_FRICTION, RAIL_RESTITUTION, RAIL_FRICTION, SPIN_DECEL, STOP_VEL, PHYSICS_DT, MAX_SHOT_SPEED, MAX_BREAK_SPEED, AIM_DEAD, AIM_RESPONSE, AIM_MAX_RATE, wrapAngle, angleDifference, CUE_LUNGE_TIME, CUE_FADE_TIME, MIN_POWER, POCKET_RADIUS, CORNER_POCKET_BACK, SIDE_POCKET_BACK, POCKET_DROP_RADIUS, SIDE_MOUTH_HALF, CORNER_MOUTH, POCKET_PLACEMENT_CLEARANCE, POCKET_DROP_TIME, BALL_GAP, clamp, shotSpeed, resetMotion, stepCloth, isResting, collideBalls, cushionBounce, setTableGeometry, rackBalls, poolModel } from "./poolModel.mjs";
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const BALL_DEF = [
@@ -21,123 +22,6 @@ const BALL_DEF = [
   { color: "#1a8c2e", label: "14", stripe: true  },
   { color: "#8c1515", label: "15", stripe: true  },
 ];
-
-const TURN_SECONDS = 30;
-const SIZE = 32;
-const R = SIZE / 2 - 2; // ball radius used by physics
-const groupOf = (n) => (n === 8 ? "eight" : n <= 7 ? "solids" : "stripes");
-
-// Pool physics in table pixels. The 820px playing length represents a 2.54m
-// (9-foot) playing surface. Values are approximate equipment calibration,
-// with separate cloth sliding, rolling, ball impact and cushion response.
-// Reference: https://drdavepoolinfo.com/faq/physics/physical-properties/
-const PX_PER_METRE = 820 / 2.54;
-const GRAVITY = 9.81 * PX_PER_METRE;
-const SLIDE_DECEL = 0.20 * GRAVITY;
-const ROLL_DECEL = 0.015 * GRAVITY;
-const BALL_RESTITUTION = 0.96;
-const BALL_FRICTION = 0.05;
-const RAIL_RESTITUTION = 0.76;
-const RAIL_FRICTION = 0.14;
-const SPIN_DECEL = 10 * R;
-const STOP_VEL = 0.65;       // subpixel motion only
-const PHYSICS_DT = 1 / 480;
-const MAX_SHOT_SPEED = 1650;
-const MAX_BREAK_SPEED = 2350;
-const AIM_DEAD = 30;          // ignore the area where a tiny drag can flip the cue
-const AIM_RESPONSE = 0.042;   // seconds; responsive, frame-rate independent smoothing
-const AIM_MAX_RATE = 10;      // radians per second; prevents sudden angle jumps
-const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
-const angleDifference = (from, to) => wrapAngle(to - from);
-const CUE_LUNGE_TIME = 0.115;
-const CUE_FADE_TIME = 0.16;
-const MIN_POWER = 2;
-const POCKET_RADIUS = 22;
-const CORNER_POCKET_BACK = 3;
-const SIDE_POCKET_BACK = 10;
-// Pocketing requires a ball actually crossing an open cushion mouth.
-// These are ball-centre clearances; the visual opening has radius 19.
-const POCKET_DROP_RADIUS = POCKET_RADIUS - 3;
-const SIDE_MOUTH_HALF = 14;
-const CORNER_MOUTH = 36; // angled path through a corner jaw
-const POCKET_PLACEMENT_CLEARANCE = 31;
-const POCKET_DROP_TIME = 0.13;
-const BALL_GAP = 2 * R + 0.6;
-const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
-const shotSpeed = (power, isBreak) =>
-  (isBreak ? MAX_BREAK_SPEED : MAX_SHOT_SPEED) * Math.pow(clamp(power / 100, 0, 1), 1.15);
-
-// rx, ry represent the surface speed associated with horizontal angular
-// velocity; when v == r, the ball is rolling without slipping. A solid
-// sphere has I = 2/5 mR², so friction changes r by 2.5 times the impulse/m.
-function resetMotion(b) {
-  b.vx = b.vy = b.rx = b.ry = b.side = 0;
-}
-function stepCloth(b, dt) {
-  const sx = b.vx - b.rx, sy = b.vy - b.ry;
-  const slip = Math.hypot(sx, sy);
-  let remaining = dt;
-  if (slip > 1e-8) {
-    const slideTime = Math.min(dt, slip / (3.5 * SLIDE_DECEL));
-    const dv = SLIDE_DECEL * slideTime;
-    const ix = sx / slip * dv, iy = sy / slip * dv;
-    b.vx -= ix; b.vy -= iy;
-    b.rx += 2.5 * ix; b.ry += 2.5 * iy;
-    remaining -= slideTime;
-  }
-  if (remaining > 1e-10) {
-    const speed = Math.hypot(b.vx, b.vy);
-    const next = Math.max(0, speed - ROLL_DECEL * remaining);
-    const k = speed > 0 ? next / speed : 0;
-    b.vx *= k; b.vy *= k;
-    b.rx = b.vx; b.ry = b.vy;
-  }
-  // Don't kill a temporarily stationary cue ball with residual draw/follow.
-  if (Math.hypot(b.vx, b.vy) <= STOP_VEL &&
-      Math.hypot(b.rx, b.ry) <= STOP_VEL) {
-    b.vx = b.vy = b.rx = b.ry = 0;
-  }
-  b.side = Math.sign(b.side) * Math.max(0, Math.abs(b.side) - SPIN_DECEL * dt);
-}
-function isResting(b) {
-  return b.vx === 0 && b.vy === 0 && b.rx === 0 && b.ry === 0;
-}
-// Equal-mass circular contact: normal impulse transfers momentum along the
-// actual line of centres; tangent impulse is limited by contact friction.
-// No axis-dependent collision response or extra energy from overlap repair.
-function collideBalls(a, b) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  const d2 = dx * dx + dy * dy, diameter = 2 * R;
-  if (d2 >= diameter * diameter) return 0;
-  const d = Math.sqrt(d2);
-  const nx = d > 1e-8 ? dx / d : 1, ny = d > 1e-8 ? dy / d : 0;
-  const tx = -ny, ty = nx;
-  const overlap = (diameter - d) * 0.5;
-  a.x -= nx * overlap; a.y -= ny * overlap;
-  b.x += nx * overlap; b.y += ny * overlap;
-  const closing = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
-  if (closing <= 0) return 0;
-  const jn = (1 + BALL_RESTITUTION) * closing * 0.5;
-  const tangentSlip = (a.vx - b.vx) * tx + (a.vy - b.vy) * ty + a.side + b.side;
-  const jt = clamp(tangentSlip / 7, -BALL_FRICTION * jn, BALL_FRICTION * jn);
-  a.vx -= jn * nx + jt * tx; a.vy -= jn * ny + jt * ty;
-  b.vx += jn * nx + jt * tx; b.vy += jn * ny + jt * ty;
-  a.side -= 2.5 * jt; b.side -= 2.5 * jt;
-  return closing;
-}
-// Cushion normal restitution and a bounded tangential impulse. Side spin
-// can alter the rebound angle, but friction cannot add kinetic energy.
-function cushionBounce(b, nx, ny) {
-  const vn = b.vx * nx + b.vy * ny;
-  if (vn >= 0) return 0;
-  const tx = -ny, ty = nx, normalImpulse = -(1 + RAIL_RESTITUTION) * vn;
-  const vt = b.vx * tx + b.vy * ty;
-  const jt = clamp(-(vt - b.side) / 3.5, -RAIL_FRICTION * normalImpulse, RAIL_FRICTION * normalImpulse);
-  b.vx += normalImpulse * nx + jt * tx;
-  b.vy += normalImpulse * ny + jt * ty;
-  b.side -= 2.5 * jt;
-  return -vn;
-}
 
 // Adapt these two lines to your match object's real field names.
 function resolveSeat(match, userId) {
@@ -554,14 +438,14 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
 
 const btnBase = { color: "white", border: "none", borderRadius: 10, padding: "12px 28px", fontSize: "1rem", fontWeight: "bold", cursor: "pointer" };
 
-function ResultOverlay({ ui, mySeat, hasSubmit, submit, onRetry, onPlayAgain }) {
+function ResultOverlay({ ui, mySeat, hasSubmit, submit, onRetry, onPlayAgain, playAgainLabel = "Play Again" }) {
   let footer;
   if (!hasSubmit) {
     footer = (
       <button onClick={onPlayAgain} style={{
         ...btnBase, background: "linear-gradient(135deg,#e8c97a,#c9a227)", color: "#1a1a2e",
         padding: "12px 36px", letterSpacing: 2, textTransform: "uppercase",
-      }}>Play Again</button>
+      }}>{playAgainLabel}</button>
     );
   } else if (mySeat == null) {
     footer = <div style={{ color: "#f87171", maxWidth: 320 }}>Result not submitted: your seat in this match couldn't be determined.</div>;
@@ -596,10 +480,12 @@ function ResultOverlay({ ui, mySeat, hasSubmit, submit, onRetry, onPlayAgain }) 
 }
 
 // ── Main component ───────────────────────────────────────────────────────────
-export default function PoolGame({ onSubmitResult, match, userId }) {
+export default function PoolGame({ onSubmitResult, match, userId, online = null }) {
   const mountRef = useRef(null);
   const gameRef = useRef(null);
   const sceneRef = useRef(null);
+  const onlineRef = useRef(online);
+  onlineRef.current = online;
   const spinRef = useRef({ x: 0, y: 0 });
   const submittedRef = useRef(false);
 
@@ -632,13 +518,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       create() {
         sceneRef.current = this;
 
-        this.tX = 500; this.tY = 300; this.tW = 820; this.tH = 440;
-        this.left = this.tX - this.tW / 2;
-        this.right = this.tX + this.tW / 2;
-        this.top = this.tY - this.tH / 2;
-        this.bottom = this.tY + this.tH / 2;
-        this.headX = this.left + this.tW * 0.25;     // head string / cue-ball spot
-        this.footX = this.left + this.tW * 0.65;     // rack apex / foot spot
+        setTableGeometry(this);
 
         this.aimAngle = null;
         this.aimTarget = null;
@@ -677,14 +557,6 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
 
         this.buildTable();
 
-        this.pocketPositions = [
-          { x: this.left - CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK, sx: -1, sy: -1 },
-          { x: this.tX, y: this.top - SIDE_POCKET_BACK, sx: 0, sy: -1 },
-          { x: this.right + CORNER_POCKET_BACK, y: this.top - CORNER_POCKET_BACK, sx: 1, sy: -1 },
-          { x: this.left - CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK, sx: -1, sy: 1 },
-          { x: this.tX, y: this.bottom + SIDE_POCKET_BACK, sx: 0, sy: 1 },
-          { x: this.right + CORNER_POCKET_BACK, y: this.bottom + CORNER_POCKET_BACK, sx: 1, sy: 1 },
-        ];
         const pg = this.add.graphics().setDepth(2);
         this.pocketPositions.forEach((p) => {
           pg.fillStyle(0x104f36, 1); pg.fillCircle(p.x, p.y, POCKET_RADIUS + 3);
@@ -694,24 +566,12 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           pg.lineStyle(2, 0x27865b, 0.95); pg.strokeCircle(p.x, p.y, POCKET_RADIUS + 1);
         });
 
-        this.cueBall = this.add.image(this.headX, this.tY, "cueball");
-        this.setupBall(this.cueBall); this.cueBall.num = 0;
-
-        this.balls = [];
-        const order = [1, 9, 2, 10, 8, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15];
-        let idx = 0;
-        for (let row = 0; row < 5; row++) {
-          for (let col = 0; col <= row; col++) {
-            const num = order[idx++];
-            const b = this.add.image(
-              this.footX + row * BALL_GAP * 0.866,
-              this.tY + (col - row / 2) * BALL_GAP,
-              `b${num}`
-            );
-            this.setupBall(b); b.num = num;
-            this.balls.push(b);
-          }
-        }
+        rackBalls(this, (num, x, y) => {
+          const ball = this.add.image(x, y, num === 0 ? "cueball" : `b${num}`);
+          this.setupBall(ball);
+          ball.num = num;
+          return ball;
+        });
 
         this.aimGfx = this.add.graphics().setDepth(9);
         this.cueGfx = this.add.graphics().setDepth(11);
@@ -722,18 +582,30 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         this.input.on("pointerupoutside", this.onAimCancel, this);
         this.input.on("gameout", () => this.finishAim());
 
-        this.startTurn(1, "Break! Player 1's turn");
+        this.onlineMode = !!onlineRef.current;
+        this.netSeq = -1;
+        this.netPhase = null;
+        this.netSoundId = 0;
+        this.netPending = null;
+        this.netPlacePreview = false;
+        this.netLerp = null;
+        if (this.onlineMode) {
+          this.applyNetworkSnapshot(onlineRef.current.snapshot);
+        } else {
+          this.startTurn(1, "Break! Player 1's turn");
+        }
       }
+
+      playBallHit(power) { playBallHit(power); }
+      playPocket() { playPocket(); }
+      playWallBounce() { playWallBounce(); }
+      onFireShot() { setUi((s) => ({ ...s, ballsMoving: true })); }
 
       setupBall(b) {
         resetMotion(b);
         b.setDepth(5);
       }
 
-      resetBall(b, x, y) {
-        resetMotion(b);
-        b.setPosition(x, y).setScale(1).setAlpha(1).setActive(true).setVisible(true);
-      }
 
       buildTable() {
         const { tX, tY, tW, tH } = this;
@@ -817,12 +689,6 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         setUi((s) => ({ ...s, time: TURN_SECONDS }));
       }
 
-      targetHint(p) {
-        const t = this.playerType[p];
-        if (!t) return "";
-        const left = this.balls.filter((b) => b.active && groupOf(b.num) === t).length;
-        return left === 0 ? " — shoot the 8-ball" : ` (${t})`;
-      }
 
       startTurn(next, message, opts = {}) {
         this.currentPlayer = next;
@@ -864,26 +730,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       }
 
       // ── Ball-in-hand helpers ──────────────────────────────────────────────
-      isSpotValid(x, y, ignore = this.cueBall, zone = this.placeZone) {
-        const m = R + 2;
-        if (x < this.left + m || x > this.right - m || y < this.top + m || y > this.bottom - m) return false;
-        if (zone && x > zone.maxX) return false;
-        if (this.pocketPositions.some((p) => Phaser.Math.Distance.Between(x, y, p.x, p.y) < POCKET_PLACEMENT_CLEARANCE)) return false;
-        return ![this.cueBall, ...this.balls].some(
-          (b) => b !== ignore && b.active && Phaser.Math.Distance.Between(b.x, b.y, x, y) < SIZE
-        );
-      }
 
-      findSpot(x, y, ignore = this.cueBall, zone = this.placeZone) {
-        if (this.isSpotValid(x, y, ignore, zone)) return { x, y };
-        for (let rad = 8; rad < 500; rad += 8)
-          for (let a = 0; a < 360; a += 15) {
-            const px = x + Math.cos((a * Math.PI) / 180) * rad;
-            const py = y + Math.sin((a * Math.PI) / 180) * rad;
-            if (this.isSpotValid(px, py, ignore, zone)) return { x: px, y: py };
-          }
-        return { x, y };
-      }
 
       drawPlaceRing(valid) {
         this.aimGfx.clear();
@@ -896,11 +743,17 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         const x = Phaser.Math.Clamp(ptr.x, this.left + R + 2, maxX);
         const y = Phaser.Math.Clamp(ptr.y, this.top + R + 2, this.bottom - R - 2);
         this.resetBall(this.cueBall, x, y);
+        if (this.onlineMode) this.netPlacePreview = true;
         this.drawPlaceRing(this.isSpotValid(x, y));
       }
 
       // ── Separate aim and shot controls ──────────────────────────────────
       canAim() {
+        if (this.onlineMode) {
+          const net = onlineRef.current;
+          return !!net?.connected && !this.netPending && this.currentPlayer === net.seat &&
+            (this.netPhase === "ready" || this.netPhase === "placing") && this.cueBall.active;
+        }
         return !this.winner && !this.shooting && !this.cueAnimating && this.cueBall.active;
       }
 
@@ -995,6 +848,11 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         if (!this.canAim()) return;
         if (this.placing) {
           if (this.isSpotValid(this.cueBall.x, this.cueBall.y)) {
+            if (this.onlineMode) {
+              this.sendNetworkAction({ type: "place", epoch: this.controlEpoch,
+                x: this.cueBall.x, y: this.cueBall.y });
+              return;
+            }
             this.placing = false;
             this.defaultAim();
             this.pushUi({ placing: false, message: `Player ${this.currentPlayer} — aim, then use the power meter` });
@@ -1011,9 +869,10 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       }
 
       canUsePower(epoch) {
-        return this.canAim() && !this.placing && this.clockRunning &&
-          this.aimAngle !== null && this.aimPointerId === null &&
-          epoch === this.controlEpoch && this.remainMs > Date.now() - this.lastTick;
+        const aimed = this.canAim() && !this.placing && this.aimAngle !== null &&
+          this.aimPointerId === null && epoch === this.controlEpoch;
+        if (this.onlineMode) return aimed && this.netPhase === "ready" && (onlineRef.current?.snapshot?.time ?? 0) > 0;
+        return aimed && this.clockRunning && this.remainMs > Date.now() - this.lastTick;
       }
 
       setShotPower(power, epoch) {
@@ -1030,6 +889,14 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         if (this.power < MIN_POWER) {
           this.setShotPower(0, epoch);
           return false;
+        }
+        if (this.onlineMode) {
+          const action = { type: "shoot", epoch, angle: this.aimAngle, power: this.power, spin: { ...spinRef.current } };
+          this.power = 0;
+          this.aimGfx.clear(); this.cueGfx.clear();
+          resetSpin();
+          this.sendNetworkAction(action);
+          return true;
         }
         this.aimGfx.clear();
         this.cueAnimating = true;
@@ -1050,14 +917,6 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
 
       // Ray/circle intersection: distance the cue-ball centre can travel before
       // touching a ball, or reaching a pocket's capture area.
-      rayEntry(cx, cy, nx, ny, x, y, radius) {
-        const dx = x - cx, dy = y - cy;
-        const along = dx * nx + dy * ny;
-        if (along <= 0) return Infinity;
-        const across = dx * ny - dy * nx;
-        if (Math.abs(across) > radius) return Infinity;
-        return Math.max(0, along - Math.sqrt(Math.max(0, radius * radius - across * across)));
-      }
 
       aimDistance(cx, cy, nx, ny) {
         // Stop at the first cushion the centre of the cue ball will reach.
@@ -1114,172 +973,133 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       }
 
       // ── Fixed-step planar billiards simulation ──────────────────────────
-      pocketEntry(b) {
-        if (!b.active) return null;
-        // A ball safely on the felt is never pocketed by proximity alone.
-        const left = b.x < this.left + R, right = b.x > this.right - R;
-        const top = b.y < this.top + R, bottom = b.y > this.bottom - R;
-        if (!left && !right && !top && !bottom) return null;
-        const speed = Math.hypot(b.vx, b.vy);
-        if (speed <= STOP_VEL) return null;
-        const nx = b.vx / speed, ny = b.vy / speed;
 
-        for (const p of this.pocketPositions) {
-          const crossX = (p.sx === -1 && left && b.vx < 0) ||
-            (p.sx === 1 && right && b.vx > 0);
-          const crossY = (p.sy === -1 && top && b.vy < 0) ||
-            (p.sy === 1 && bottom && b.vy > 0);
-          let open = false;
-          if (p.sx === 0) {
-            open = crossY && Math.abs(b.x - p.x) <= SIDE_MOUTH_HALF;
-          } else {
-            const nearX = p.sx === -1 ? b.x <= this.left + CORNER_MOUTH : b.x >= this.right - CORNER_MOUTH;
-            const nearY = p.sy === -1 ? b.y <= this.top + CORNER_MOUTH : b.y >= this.bottom - CORNER_MOUTH;
-            open = (crossX && nearY) || (crossY && nearX);
-          }
-          // A grazing ball headed along or away from the opening rebounds
-          // from the rail instead of being swallowed by an invisible radius.
-          if (open && Number.isFinite(this.rayEntry(b.x, b.y, nx, ny, p.x, p.y, POCKET_DROP_RADIUS))) return p;
+
+
+
+
+
+      // The online board is a view of authoritative server snapshots.
+      // Local aiming/power may be previewed, but no client moves or pots balls.
+      applyNetworkSnapshot(snap, force = false) {
+        if (!snap || (!force && snap.seq <= this.netSeq)) return;
+        const first = this.netSeq < 0;
+        const previousPhase = this.netPhase, previousEpoch = this.controlEpoch;
+        const changed = first || previousPhase !== snap.phase || previousEpoch !== snap.controlEpoch || force;
+        this.netSeq = Math.max(this.netSeq, snap.seq);
+        this.netPhase = snap.phase;
+        const mine = snap.turn === onlineRef.current?.seat;
+        if (this.netPending && (this.netPending.epoch !== snap.controlEpoch ||
+            this.netPending.phase !== snap.phase || force)) this.netPending = null;
+        this.currentPlayer = snap.turn;
+        this.playerType = { 1: snap.p1.type, 2: snap.p2.type };
+        this.controlEpoch = snap.controlEpoch;
+        this.placing = snap.placing;
+        this.placeZone = snap.placeZone;
+        this.isBreakShot = snap.isBreakShot;
+        this.winner = snap.winner;
+        this.shooting = snap.phase === "moving";
+        this.cueAnimating = false;
+        this.clockRunning = false;
+
+        const skipCue = mine && !changed && snap.phase === "placing" &&
+          this.netPlacePreview && !this.netPending;
+        if (changed) {
+          this.netPlacePreview = false;
+          this.finishAim();
+          this.power = 0;
+          this.aimGfx.clear(); this.cueGfx.clear();
         }
-        return null;
-      }
-
-      checkPocket(b) {
-        const pocket = this.pocketEntry(b);
-        if (!pocket) return false;
-        const speed = Math.hypot(b.vx, b.vy);
-        const distance = Math.hypot(pocket.x - b.x, pocket.y - b.y);
-        this.pocketDrops.push({
-          ball: b, x: b.x, y: b.y, pocket, elapsed: 0,
-          rollTime: clamp(distance / Math.max(80, speed), 0.055, 0.20), sounded: false,
-        });
-        // Remove it from collision physics at the mouth but keep it visible.
-        // It rolls to the hole, then shrinks and fades as it falls.
-        resetMotion(b);
-        b.setActive(false);
-        if (b.num === 0) this.shot.cuePotted = true;
+        const byNum = new Map([this.cueBall, ...this.balls].map((b) => [b.num, b]));
+        const lerp = [];
+        for (const state of snap.balls) {
+          const b = byNum.get(state.num);
+          if (!b || (skipCue && state.num === 0)) continue;
+          const smooth = !first && snap.phase === "moving" && b.visible && state.visible;
+          if (smooth) lerp.push({ b, x: b.x, y: b.y, toX: state.x, toY: state.y });
+          else b.setPosition(state.x, state.y);
+          b.setScale(state.scale).setAlpha(state.alpha).setActive(state.active).setVisible(state.visible);
+        }
+        this.netLerp = lerp.length ? { elapsed: 0, balls: lerp } : null;
+        if (first) this.netSoundId = snap.soundId;
         else {
-          this.pottedAll.push(b.num);
-          this.pottedBy.set(b.num, this.currentPlayer);
-          this.shot.potted.push(b.num);
-        }
-        return true;
-      }
-
-      stepPocketDrops(dt) {
-        let indicatorChanged = false;
-        for (let i = this.pocketDrops.length - 1; i >= 0; i--) {
-          const d = this.pocketDrops[i], b = d.ball;
-          d.elapsed += dt;
-          const roll = clamp(d.elapsed / d.rollTime, 0, 1);
-          b.setPosition(d.x + (d.pocket.x - d.x) * roll, d.y + (d.pocket.y - d.y) * roll);
-          if (roll < 1) continue; // stay full-sized and visible until inside
-          if (!d.sounded) { d.sounded = true; playPocket(); }
-          const fall = clamp((d.elapsed - d.rollTime) / POCKET_DROP_TIME, 0, 1);
-          b.setScale(1 - 0.95 * fall).setAlpha(1 - fall * fall);
-          if (fall >= 1) {
-            b.setVisible(false);
-            this.pocketDrops.splice(i, 1);
-            if (b.num !== 0) indicatorChanged = true;
+          for (const sound of snap.sounds) {
+            if (sound.id <= this.netSoundId) continue;
+            if (sound.type === "hit") playBallHit(sound.power);
+            else if (sound.type === "rail") playWallBounce();
+            else if (sound.type === "pocket") playPocket();
           }
+          this.netSoundId = Math.max(this.netSoundId, snap.soundId);
         }
-        if (indicatorChanged) this.syncRackIndicators();
-      }
-
-      constrainBall(b) {
-        if (!b.active || this.checkPocket(b)) return;
-        let hit = 0;
-        if (b.x < this.left + R) {
-          b.x = this.left + R; hit = Math.max(hit, cushionBounce(b, 1, 0));
-        } else if (b.x > this.right - R) {
-          b.x = this.right - R; hit = Math.max(hit, cushionBounce(b, -1, 0));
+        if (changed && mine && !this.netPending) {
+          if (snap.phase === "ready") this.defaultAim();
+          else if (snap.phase === "placing") this.drawPlaceRing(true);
         }
-        if (b.y < this.top + R) {
-          b.y = this.top + R; hit = Math.max(hit, cushionBounce(b, 0, 1));
-        } else if (b.y > this.bottom - R) {
-          b.y = this.bottom - R; hit = Math.max(hit, cushionBounce(b, 0, -1));
-        }
-        if (hit > 0) {
-          if (this.shot.contact) this.shot.railAfter = true;
-          if (hit > 60) playWallBounce();
-        }
-      }
-
-      physicsStep(dt) {
-        this.stepPocketDrops(dt);
-        const balls = [this.cueBall, ...this.balls].filter((b) => b.active);
-        for (const b of balls) {
-          stepCloth(b, dt * 0.5);
-          b.x += b.vx * dt;
-          b.y += b.vy * dt;
-          stepCloth(b, dt * 0.5);
-          this.constrainBall(b);
-        }
-
-        // Revisit contact clusters to resolve a rack impact without giving
-        // touching balls artificial speed. All pairs use the same mass.
-        for (let pass = 0; pass < 4; pass++) {
-          for (let i = 0; i < balls.length; i++) {
-            const a = balls[i];
-            if (!a.active) continue;
-            for (let j = i + 1; j < balls.length; j++) {
-              const b = balls[j];
-              if (!b.active) continue;
-              const impact = collideBalls(a, b);
-              if (impact <= 0) continue;
-              if (!this.shot.contact && (a.num === 0 || b.num === 0)) {
-                this.shot.contact = true;
-                this.shot.firstHit = a.num === 0 ? b.num : a.num;
-              }
-              if (impact > 40) playBallHit(Math.min(impact / 10, 100));
+        if (snap.phase === "moving") {
+          this.aimGfx.clear(); this.cueGfx.clear();
+          const a = snap.cueAnim;
+          if (a) {
+            const { nx, ny, power, cx, cy, t } = a;
+            const base = 18 + power * 0.4;
+            if (t < CUE_LUNGE_TIME) {
+              const f = clamp(t / CUE_LUNGE_TIME, 0, 1);
+              this._drawCueRaw(cx, cy, nx, ny, base + (R - base) * f * f, 1);
+            } else {
+              const f = clamp((t - CUE_LUNGE_TIME) / CUE_FADE_TIME, 0, 1);
+              const follow = (3 + 10 * power / 100) * (1 - (1 - f) ** 2);
+              const travel = Math.max(0, (this.cueBall.x - cx) * nx + (this.cueBall.y - cy) * ny);
+              this._drawCueRaw(cx, cy, nx, ny, R - Math.min(follow, travel), 1 - f * f);
             }
           }
-          for (const b of balls) this.constrainBall(b);
         }
-        const stopped = this.pocketDrops.length === 0 && balls.every((b) => !b.active || isResting(b));
-        this.settleTime = stopped ? this.settleTime + dt : 0;
-        if (this.settleTime >= 0.15) {
-          this.shooting = false;
-          this.settleTime = 0;
-          this.simAccumulator = 0;
-          for (const b of balls) if (b.active) resetMotion(b);
-          this.resolveTurn();
-        }
+        const pending = this.netPending;
+        setUi((prev) => ({
+          ...prev, p1: snap.p1, p2: snap.p2, turn: snap.turn,
+          controlEpoch: snap.controlEpoch, time: snap.time, winner: snap.winner,
+          winReason: snap.winReason, placing: snap.placing,
+          ballsMoving: snap.phase === "moving" || pending?.type === "shoot",
+          message: pending ? "Sending…" : snap.message,
+          power: changed || !mine || snap.phase !== "ready" || pending ? 0 : prev.power,
+        }));
       }
 
-      fireShot() {
-        const { nx, ny, spd, power, spin } = this.cueAnimShot;
-        let ax = nx, ay = ny;
-        const off = Math.hypot(spin.x, spin.y);
-        if (off > 0.85) { // miscue when striking near the edge of the ball
-          const a = Phaser.Math.FloatBetween(-0.12, 0.12) * ((off - 0.85) / 0.15);
-          ax = nx * Math.cos(a) - ny * Math.sin(a);
-          ay = nx * Math.sin(a) + ny * Math.cos(a);
+      networkStep(dt) {
+        const net = onlineRef.current;
+        this.applyNetworkSnapshot(net?.snapshot);
+        if (!net?.connected && this.aimPointerId !== null) this.finishAim();
+        if (this.netLerp) {
+          const frame = this.netLerp;
+          frame.elapsed += dt;
+          const f = clamp(frame.elapsed / 0.03, 0, 1);
+          for (const m of frame.balls) m.b.setPosition(m.x + (m.toX - m.x) * f, m.y + (m.toY - m.y) * f);
+          if (f >= 1) this.netLerp = null;
         }
-        const cue = this.cueBall;
-        resetMotion(cue);
-        cue.vx = ax * spd; cue.vy = ay * spd;
-        // A centre strike initially slides. Top/bottom tip offset supplies
-        // follow/draw through horizontal spin, not an artificial push.
-        cue.rx = -spin.y * spd * 1.5 * ax;
-        cue.ry = -spin.y * spd * 1.5 * ay;
-        cue.side = spin.x * spd * 1.25;
+        this.updateAim(dt);
+      }
 
-        const myType = this.playerType[this.currentPlayer];
-        this.shot = {
-          firstHit: null, contact: false, railAfter: false, potted: [], cuePotted: false,
-          isBreak: this.isBreakShot, spin: { ...spin }, power, angle: Math.atan2(ny, nx),
-          clearedBefore: !!myType && this.balls.every((b) => !b.active || groupOf(b.num) !== myType),
-        };
-        playBallHit(power);
-        this.shooting = true;
-        this.settleTime = 0;
-        this.simAccumulator = 0;
-        setUi((s) => ({ ...s, ballsMoving: true }));
+      sendNetworkAction(action) {
+        const net = onlineRef.current;
+        if (!net?.connected || this.netPending) return;
+        const pending = { epoch: action.epoch, phase: this.netPhase, type: action.type };
+        this.netPending = pending;
+        this.finishAim();
+        setUi((s) => ({ ...s, power: 0, ballsMoving: action.type === "shoot", message: "Sending…" }));
+        net.sendAction(action).catch((err) => {
+          // A newer snapshot may already have accepted the action. Never
+          // overwrite that newer turn with an old HTTP error.
+          if (this.netPending !== pending || sceneRef.current !== this) return;
+          this.netPending = null;
+          this.applyNetworkSnapshot(onlineRef.current?.snapshot, true);
+          setUi((s) => ({ ...s, message: err.message || "Couldn't send action. Try again." }));
+        });
       }
 
       // ── Frame loop ────────────────────────────────────────────────────────
       update(_time, frameDelta) {
+        if (this.onlineMode) {
+          this.networkStep(Math.min(Math.max(frameDelta || 0, 0), 100) / 1000);
+          return;
+        }
         const now = Date.now();
         const dt = now - this.lastTick;
         this.lastTick = now;
@@ -1337,89 +1157,8 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       }
 
       // ── Rules (8-ball, simplified WPA/BCA style) ──────────────────────────
-      resolveTurn() {
-        if (this.winner) return;
-        const s = this.shot;
-        const me = this.currentPlayer, opp = me === 1 ? 2 : 1;
-        const myType = this.playerType[me];
 
-        // 8-ball potted on the break is re-spotted, not a win or loss.
-        let respot8 = false;
-        if (s.isBreak && s.potted.includes(8)) {
-          respot8 = true;
-          s.potted = s.potted.filter((n) => n !== 8);
-          this.pottedAll = this.pottedAll.filter((n) => n !== 8);
-          this.pottedBy.delete(8);
-        }
 
-        let foul = null;
-        if (s.cuePotted) foul = "Scratch";
-        else if (s.firstHit === null) foul = "No ball hit";
-        else if (!myType) { if (s.firstHit === 8) foul = "8-ball hit first on an open table"; }
-        else if (s.clearedBefore ? s.firstHit !== 8 : groupOf(s.firstHit) !== myType)
-          foul = s.clearedBefore ? "Must hit the 8-ball first" : `Must hit ${myType} first`;
-        if (!foul && s.potted.length === 0 && !s.railAfter) foul = "No rail after contact";
-
-        if (s.potted.includes(8)) {
-          const legal = !foul && !!myType && s.clearedBefore;
-          this.logShot(s, me, foul);
-          this.endGame(legal ? me : opp, legal ? "Sank the 8-ball" : foul ? `8-ball potted on a foul (${foul})` : "8-ball potted too early");
-          return;
-        }
-
-        // Table opens after the break; groups are assigned on the first legal pot.
-        if (!myType && !foul && !s.isBreak) {
-          const first = s.potted.find((n) => n !== 8);
-          if (first) {
-            const t = groupOf(first);
-            this.playerType[me] = t;
-            this.playerType[opp] = t === "solids" ? "stripes" : "solids";
-          }
-        }
-
-        const t = this.playerType[me];
-        const pottedOwn = t ? s.potted.some((n) => groupOf(n) === t) : s.potted.length > 0;
-
-        this.logShot(s, me, foul);
-        this.isBreakShot = false;
-
-        if (respot8) {
-          const ball8 = this.balls.find((b) => b.num === 8);
-          const spot = this.findSpot(this.footX, this.tY, ball8, null);
-          this.resetBall(ball8, spot.x, spot.y);
-        }
-
-        if (foul) {
-          const zone = s.isBreak && s.cuePotted ? { maxX: this.headX } : null;
-          this.startTurn(opp, `Foul: ${foul}. Player ${opp} — ball in hand${this.targetHint(opp)}`, { ballInHand: true, zone });
-        } else if (pottedOwn) {
-          this.startTurn(me, `Player ${me} shoots again${this.targetHint(me)}`);
-        } else {
-          this.startTurn(opp, `Player ${opp}'s turn${this.targetHint(opp)}`);
-        }
-      }
-
-      logShot(s, player, foul) {
-        this.shotLog.push({
-          player, angle: +s.angle.toFixed(4), power: Math.round(s.power),
-          spin: { x: +s.spin.x.toFixed(2), y: +s.spin.y.toFixed(2) },
-          firstHit: s.firstHit, potted: [...s.potted], cuePotted: s.cuePotted, foul, t: Date.now(),
-        });
-      }
-
-      getPlayerRacks() {
-        // Do not display a ball until its pocket animation has finished.
-        const dropping = new Set(this.pocketDrops.map((d) => d.ball.num));
-        const racks = { 1: [], 2: [] };
-        for (const n of this.pottedAll) {
-          if (dropping.has(n)) continue;
-          const group = groupOf(n);
-          const owner = this.playerType[1] === group ? 1 :
-            this.playerType[2] === group ? 2 : this.pottedBy.get(n);
-          if (owner === 1 || owner === 2) racks[owner].push(n);
-        }
-        return racks;
-      }
 
       syncRackIndicators() {
         const racks = this.getPlayerRacks();
@@ -1450,6 +1189,8 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       pushUi(patch) { this.syncScores(); setUi((s) => ({ ...s, ...patch })); }
     }
 
+    Object.assign(PoolScene.prototype, poolModel);
+
     gameRef.current = new Phaser.Game({
       type: Phaser.AUTO,
       parent: mountRef.current,
@@ -1464,7 +1205,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       sceneRef.current = null;
     };
     // eslint-disable-next-line
-  }, [session]);
+  }, [session, online?.roomId]);
 
   // ── Automatic result submission ───────────────────────────────────────────
   const sendResult = useCallback(async () => {
@@ -1493,6 +1234,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
   }, [ui.winner, onSubmitResult, sendResult]);
 
   const playAgain = () => {
+    if (online) { online.onLeave(); return; }
     submittedRef.current = false;
     setSubmit({ status: "idle", error: null });
     setSpin({ x: 0, y: 0 });
@@ -1501,8 +1243,10 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
   };
 
   // ── Render ────────────────────────────────────────────────────────────────
-  const timerRunning = !ui.winner && !ui.ballsMoving;
-  const spinLocked = ui.ballsMoving || !!ui.winner || ui.placing;
+  const onlineLocked = !!online && (!online.connected || online.seat !== ui.turn ||
+    online.snapshot?.phase === "waiting" || online.snapshot?.phase === "finished" || online.snapshot?.phase === "moving");
+  const timerRunning = !ui.winner && !ui.ballsMoving && (!online || online.snapshot?.phase !== "waiting");
+  const spinLocked = onlineLocked || ui.ballsMoving || !!ui.winner || ui.placing;
 
   return (
     <div style={{
@@ -1552,7 +1296,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       {ui.winner && (
         <ResultOverlay
           ui={ui} mySeat={mySeat} hasSubmit={!!onSubmitResult}
-          submit={submit} onRetry={sendResult} onPlayAgain={playAgain}
+          submit={submit} onRetry={sendResult} onPlayAgain={playAgain} playAgainLabel={online ? "Back to rooms" : "Play Again"}
         />
       )}
     </div>
