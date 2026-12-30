@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+import * as model from "../src/poolModel.mjs";
 import { PracticeMatch, createPracticeApi } from "../backend/practice-server.mjs";
 import { PHYSICS_DT, shotSpeed } from "../src/poolModel.mjs";
 
@@ -50,6 +52,38 @@ test("one server clock decides turns and validates ball-in-hand", () => {
   assert.equal(game.cueBall.x,game.headX-30);
 });
 
+test("aim preview is read-only, validated against the current seat and turn, and cleared on transitions", () => {
+  const game = new PracticeMatch(0);
+  assert.equal(game.snapshot("TEST",1,1).aimPreview,null);
+  game.begin(0);
+  const start = game.snapshot("TEST",2,2);
+  assert.deepEqual(start.aimPreview,{angle:0,power:0});
+  const aim = {type:"aim",epoch:game.controlEpoch,angle:-0.65,power:74};
+  assert.throws(()=>game.act(2,aim,100),/not your turn/);
+  assert.throws(()=>game.act(1,{...aim,angle:Infinity},100),/Invalid aim/);
+  assert.throws(()=>game.act(1,{...aim,power:101},100),/Invalid aim/);
+  game.act(1,aim,100);
+  const preview=game.snapshot("TEST",3,2);
+  assert.ok(Math.abs(preview.aimPreview.angle-aim.angle)<1e-12);
+  assert.equal(preview.aimPreview.power,74);
+  assert.deepEqual(preview.balls,start.balls);
+  assert.equal(preview.phase,"ready");assert.equal(preview.controlEpoch,start.controlEpoch);
+  assert.equal(game.deadline,30000);
+  game.act(1,{...aim,power:0},110);
+  assert.equal(game.snapshot("TEST",4,2).aimPreview.power,0);
+  game.act(1,{type:"shoot",epoch:aim.epoch,power:100,angle:0,spin:{x:0,y:0}},120);
+  assert.equal(game.snapshot("TEST",5,2).aimPreview,null);
+  assert.throws(()=>game.act(1,aim,130),/not ready/);
+  // A new turn gets its own default aiming line; an old preview can't leak.
+  game.startTurn(1,"New turn");
+  assert.throws(()=>game.act(1,aim,140),/turn has changed/);
+  assert.equal(game.snapshot("TEST",6,2).aimPreview.power,0);
+  game.startTurn(2,"Ball in hand",{ballInHand:true});
+  assert.equal(game.snapshot("TEST",7,2).aimPreview,null);
+  game.act(2,{type:"place",epoch:game.controlEpoch,x:game.headX,y:game.tY},150);
+  assert.equal(game.snapshot("TEST",8,2).aimPreview.power,0);
+});
+
 test("two clients receive identical server state, each authenticated seat is enforced, and SSE updates", async () => {
   let now = 100000;
   const api = createPracticeApi({ now: () => now, autoTick: false });
@@ -78,6 +112,13 @@ test("two clients receive identical server state, each authenticated seat is enf
     const stream=await fetch(base+path+"/events",{headers:{Authorization:"Bearer "+two.token},signal:abort.signal});
     assert.equal(stream.status,200);reader=stream.body.getReader();
     const first=await reader.read();assert.match(new TextDecoder().decode(first.value),/"phase":"ready"/);
+    const aim={type:"aim",epoch:two.snapshot.controlEpoch,angle:0.35,power:67};
+    assert.equal((await call(path+"/action",two.token,aim)).status,403);
+    const aimAccepted=await call(path+"/action",one.token,aim);
+    assert.equal(aimAccepted.status,200);
+    assert.equal(aimAccepted.data.aimPreview.power,67);
+    const aimFrame=await reader.read();
+    assert.match(new TextDecoder().decode(aimFrame.value),/"aimPreview":\{"angle":[0-9.]+,"power":67\}/);
     const shot={type:"shoot",epoch:two.snapshot.controlEpoch,power:100,angle:0,spin:{x:0,y:0}};
     assert.equal((await call(path+"/action",two.token,shot)).status,403);
     assert.equal((await call(path+"/action",one.token,{...shot,power:101})).status,400);
@@ -95,4 +136,52 @@ test("two clients receive identical server state, each authenticated seat is enf
     abort.abort();if(reader) await reader.cancel().catch(()=>{});
     api.close();server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));
   }
+});
+
+test("waiting screen renders the remote cue and power without allowing input or echoing a preview", async () => {
+  const source=readFileSync(new URL("../src/PoolGame.jsx",import.meta.url),"utf8");
+  const sceneCode=source.slice(source.indexOf("    class PoolScene"),source.indexOf("    Object.assign(PoolScene.prototype"));
+  const noop=()=>{};
+  const graphics=new Proxy({}, {get:()=>()=>graphics});
+  const image=(x,y)=>({x,y,active:true,visible:true,
+    setPosition(x,y){this.x=x;this.y=y;return this;},
+    setDepth(){return this;},setActive(v){this.active=v;return this;},
+    setVisible(v){this.visible=v;return this;},setAlpha(){return this;},setScale(){return this;}});
+  const Phaser={Scene:class {constructor(){this.add={graphics:()=>graphics,image};this.input={on:noop};}},
+    Math:{Clamp:model.clamp}};
+  const refs={onlineRef:{current:null},sceneRef:{current:null},spinRef:{current:{x:0,y:0}}};
+  let ui={p1:{},p2:{}};
+  const hooks={...refs,setUi:fn=>{ui=fn(ui);},resetSpin:noop,playBallHit:noop,playWallBounce:noop,playPocket:noop};
+  const args={...model,Phaser,...hooks};
+  const Scene=new Function(...Object.keys(args),sceneCode+
+    "\nObject.assign(PoolScene.prototype,poolModel);return PoolScene;")(...Object.values(args));
+  Scene.prototype.buildTable=noop;
+  const game=new PracticeMatch(0);game.begin(0);
+  let sent=0;
+  const net={seat:2,connected:true,snapshot:game.snapshot("TEST",1,2),
+    sendPreview:async()=>{sent++;},sendAction:async()=>{assert.fail("Waiting player must not send shots");}};
+  refs.onlineRef.current=net;
+  const view=new Scene();view.create();
+  let drawn;
+  const originalDraw=view.drawAim.bind(view);
+  view.drawAim=(angle,power)=>{drawn={angle,power};originalDraw(angle,power);};
+  assert.equal(view.canAim(),false);
+  game.act(1,{type:"aim",epoch:game.controlEpoch,angle:0.7,power:80},50);
+  net.snapshot=game.snapshot("TEST",2,2);
+  for(let i=0;i<30;i++)view.networkStep(1/60);
+  assert.ok(Math.abs(drawn.angle-0.7)<1e-5);
+  assert.ok(Math.abs(drawn.power-80)<1e-3);
+  assert.equal(ui.power,80);
+  assert.equal(view.setShotPower(100,game.controlEpoch),false);
+  assert.equal(view.shootFromMeter(100,game.controlEpoch),false);
+  assert.equal(sent,0);
+  game.act(1,{type:"shoot",epoch:game.controlEpoch,angle:0.7,power:80,spin:{x:0,y:0}},60);
+  net.snapshot=game.snapshot("TEST",3,2);view.networkStep(1/60);
+  assert.equal(view.remoteAim,null);assert.equal(ui.power,0);
+  game.startTurn(2,"New turn");
+  net.snapshot=game.snapshot("TEST",4,2);view.networkStep(1/60);
+  assert.equal(view.canAim(),true);
+  assert.equal(view.remoteAim,null);
+  assert.equal(sent,1);
+  await new Promise(resolve=>setImmediate(resolve));
 });

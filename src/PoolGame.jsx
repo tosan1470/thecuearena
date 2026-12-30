@@ -309,7 +309,7 @@ function powerFromPull(startY, currentY, height) {
   return Math.round(clamp((startY - currentY) / Math.max(1, height), 0, 1) * 100);
 }
 
-function PowerMeter({ pct, disabled, onChange, onRelease }) {
+function PowerMeter({ pct, disabled, watching = false, onChange, onRelease }) {
   const activePointer = useRef(null);
   const [pulling, setPulling] = useState(false);
   const color = pct > 70 ? "#ef4444" : pct > 40 ? "#f59e0b" : "#22c55e";
@@ -327,12 +327,12 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
     <div style={{
       display: "flex", flexDirection: "column", alignItems: "center", gap: 8, padding: "12px 8px",
       background: "rgba(0,0,0,0.55)", border: "1px solid rgba(232,201,122,0.25)", borderRadius: 12,
-      flexShrink: 0, opacity: disabled ? 0.5 : 1,
+      flexShrink: 0, opacity: disabled && !watching ? 0.5 : 1,
     }}>
       <div style={{ color: "#e8c97a", fontSize: 10, fontWeight: "bold", letterSpacing: 1 }}>POWER</div>
       <div
         role="slider"
-        aria-label="Spring-loaded shot power. Hold and pull upward, then release to shoot. Or adjust with arrow keys and press Enter."
+        aria-label={watching ? "Opponent’s shot power (view only)" : "Spring-loaded shot power. Hold and pull upward, then release to shoot. Or adjust with arrow keys and press Enter."}
         aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
         aria-disabled={disabled} tabIndex={disabled ? -1 : 0}
         onPointerDown={(e) => {
@@ -431,7 +431,7 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
         </div>
       </div>
       <div style={{ color, fontSize: 14, fontWeight: "bold", minWidth: 38, textAlign: "center" }}>{pct}%</div>
-      <div style={{ fontSize: 9, textAlign: "center", lineHeight: 1.4, color: "#b7aa8d" }}>PULL UP<br />RELEASE</div>
+      <div style={{ fontSize: 9, textAlign: "center", lineHeight: 1.4, color: "#b7aa8d" }}>{watching ? <>VIEW<br />ONLY</> : <>PULL UP<br />RELEASE</>}</div>
     </div>
   );
 }
@@ -589,6 +589,10 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
         this.netPending = null;
         this.netPlacePreview = false;
         this.netLerp = null;
+        this.remoteAim = null;
+        this.lastPreview = null;
+        this.previewRequest = null;
+        this.nextPreviewAt = 0;
         if (this.onlineMode) {
           this.applyNetworkSnapshot(onlineRef.current.snapshot);
         } else {
@@ -935,7 +939,7 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
         return Math.max(0, distance);
       }
 
-      drawAim(angle) {
+      drawAim(angle, power = this.power) {
         this.aimGfx.clear(); this.cueGfx.clear();
         const cx = this.cueBall.x, cy = this.cueBall.y;
         const nx = Math.cos(angle), ny = Math.sin(angle);
@@ -954,7 +958,7 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
         }
         this.aimGfx.lineStyle(1.5, 0xffffff, 0.6);
         this.aimGfx.strokeCircle(cx, cy, SIZE / 2 + 3);
-        this._drawCueRaw(cx, cy, nx, ny, 18 + this.power * 0.4, 1.0);
+        this._drawCueRaw(cx, cy, nx, ny, 18 + power * 0.4, 1.0);
       }
 
       _drawCueRaw(cx, cy, nx, ny, p, alpha) {
@@ -1006,6 +1010,8 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
           this.netPlacePreview && !this.netPending;
         if (changed) {
           this.netPlacePreview = false;
+          this.remoteAim = null;
+          this.lastPreview = null;
           this.finishAim();
           this.power = 0;
           this.aimGfx.clear(); this.cueGfx.clear();
@@ -1035,6 +1041,16 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
           if (snap.phase === "ready") this.defaultAim();
           else if (snap.phase === "placing") this.drawPlaceRing(true);
         }
+        // The active player keeps immediate local aiming; everyone else only
+        // draws the validated preview, never feeding it back into shot controls.
+        const preview = snap.phase === "ready" && !mine ? snap.aimPreview : null;
+        if (preview) {
+          if (!this.remoteAim) {
+            this.remoteAim = { angle: preview.angle, power: preview.power };
+          }
+          this.remoteAim.targetAngle = preview.angle;
+          this.remoteAim.targetPower = preview.power;
+        } else this.remoteAim = null;
         if (snap.phase === "moving") {
           this.aimGfx.clear(); this.cueGfx.clear();
           const a = snap.cueAnim;
@@ -1059,7 +1075,7 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
           winReason: snap.winReason, placing: snap.placing,
           ballsMoving: snap.phase === "moving" || pending?.type === "shoot",
           message: pending ? "Sending…" : snap.message,
-          power: changed || !mine || snap.phase !== "ready" || pending ? 0 : prev.power,
+          power: preview ? preview.power : changed || !mine || snap.phase !== "ready" || pending ? 0 : prev.power,
         }));
       }
 
@@ -1075,6 +1091,34 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
           if (f >= 1) this.netLerp = null;
         }
         this.updateAim(dt);
+        if (this.remoteAim) {
+          const a = this.remoteAim;
+          const ease = 1 - Math.exp(-dt / 0.035);
+          a.angle = wrapAngle(a.angle + angleDifference(a.angle, a.targetAngle) * ease);
+          a.power += (a.targetPower - a.power) * ease;
+          this.drawAim(a.angle, a.power);
+        } else this.sendAimPreview();
+      }
+
+      sendAimPreview() {
+        const net = onlineRef.current;
+        if (!net?.sendPreview || !this.canAim() || this.netPhase !== "ready" ||
+            this.aimAngle === null || this.previewRequest || performance.now() < this.nextPreviewAt) return;
+        const current = { type: "aim", epoch: this.controlEpoch, angle: this.aimAngle, power: Math.round(this.power) };
+        const last = this.lastPreview;
+        // One request in flight, no backlog. The next frame always sends the
+        // latest displayed angle/power instead of replaying old pointer events.
+        if (last && last.epoch === current.epoch &&
+            Math.abs(angleDifference(last.angle, current.angle)) < 0.0005 && last.power === current.power) return;
+        this.lastPreview = current;
+        this.previewRequest = current;
+        this.nextPreviewAt = performance.now() + 60;
+        net.sendPreview(current).catch(() => {
+          if (this.lastPreview === current) this.lastPreview = null;
+          this.nextPreviewAt = performance.now() + 200;
+        }).finally(() => {
+          if (this.previewRequest === current) this.previewRequest = null;
+        });
       }
 
       sendNetworkAction(action) {
@@ -1274,6 +1318,7 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
 
       <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10, width: "100%", maxWidth: 1260 }}>
         <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked}
+          watching={!!online && online.seat !== ui.turn && online.snapshot?.phase === "ready"}
           onChange={(power) => sceneRef.current?.setShotPower(power, ui.controlEpoch)}
           onRelease={(power) => sceneRef.current?.shootFromMeter(power, ui.controlEpoch)} />
 

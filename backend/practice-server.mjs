@@ -47,6 +47,7 @@ export class PracticeMatch {
     this.deadline = null;
     this.lastTime = TURN_SECONDS;
     this.message = "Waiting for Player 2";
+    this.aimPreview = null;
     this.soundId = 0;
     this.sounds = [];
   }
@@ -70,6 +71,7 @@ export class PracticeMatch {
   startTurn(next, message, opts = {}) {
     this.currentPlayer = next;
     this.controlEpoch++;
+    this.aimPreview = null;
     this.placing = !!opts.ballInHand;
     this.placeZone = opts.zone || null;
     this.cueAnimating = false;
@@ -95,6 +97,7 @@ export class PracticeMatch {
   }
   endGame(winner, reason) {
     this.winner = winner;
+    this.aimPreview = null;
     this.winReason = reason;
     this.deadline = null;
     this.shooting = false;
@@ -125,7 +128,20 @@ export class PracticeMatch {
       }
       this.resetBall(this.cueBall, action.x, action.y);
       this.placing = false;
+      this.aimPreview = null;
       this.message = `Player ${seat} — aim, then use the power meter`;
+      return;
+    }
+    // Visual-only preview. It cannot move a ball, change the turn or take a shot.
+    if (action.type === "aim") {
+      if (this.phase !== "ready") throw failure("The table is not ready for aiming");
+      if (!finite(action.angle) || !finite(action.power) || action.power < 0 || action.power > 100) {
+        throw failure("Invalid aim preview", 400);
+      }
+      this.aimPreview = {
+        angle: Math.atan2(Math.sin(action.angle), Math.cos(action.angle)),
+        power: Math.round(action.power),
+      };
       return;
     }
     if (action.type !== "shoot") throw failure("Unknown action", 400);
@@ -135,6 +151,7 @@ export class PracticeMatch {
         !spin || !finite(spin.x) || !finite(spin.y) || Math.hypot(spin.x, spin.y) > 1.000001) {
       throw failure("Invalid shot controls", 400);
     }
+    this.aimPreview = null;
     this.lastTime = this.time;
     this.deadline = null;
     this.cueAnimating = true;
@@ -188,6 +205,10 @@ export class PracticeMatch {
       winner: this.winner, winReason: this.winReason, p1: player(1), p2: player(2),
       balls: [this.cueBall, ...this.balls].map(({ num, x, y, active, visible, scale, alpha }) =>
         ({ num, x, y, active, visible, scale, alpha })),
+      aimPreview: this.phase === "ready" ? this.aimPreview ?? {
+        angle: Math.atan2(this.tY - this.cueBall.y, (this.isBreakShot ? this.footX : this.tX) - this.cueBall.x),
+        power: 0,
+      } : null,
       cueAnim: this.cueAnimating ? { ...this.cueAnimShot, t: this.cueAnimT } : null,
       soundId: this.soundId, sounds: this.sounds.slice(),
     };

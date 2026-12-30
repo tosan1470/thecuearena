@@ -156,6 +156,15 @@ export default function OnlinePractice() {
     accept(snap);
     return snap;
   };
+  // A slow preview request must not block the real shot or placement request.
+  const sendPreview = async (action) => {
+    const current = activeSession.current;
+    if (!current || !connected) throw new Error("Disconnected");
+    const snap = await request("/" + current.roomId + "/action", {
+      token: current.token, body: action, signal: AbortSignal.timeout(2000),
+    });
+    accept(snap);
+  };
   if (!session) return (
     <div style={{ minHeight: "100vh", background: "#0d1117", color: "#f0e5cb", display: "grid", placeItems: "center", padding: 20, fontFamily: "Arial,sans-serif" }}>
       <div style={{ width: "100%", maxWidth: 420, padding: 22, boxSizing: "border-box", background: "#171b23", border: "1px solid #66552d", borderRadius: 15 }}>
@@ -193,7 +202,7 @@ export default function OnlinePractice() {
         <button onClick={leave} style={secondary}>Leave room</button>
         {error && <span role="alert" style={{ color: "#fca5a5" }}>{error}</span>}
       </div>
-      {snapshot ? <PoolGame online={{ roomId: session.roomId, seat: session.seat, snapshot, connected, sendAction, onLeave: leave }} /> :
+      {snapshot ? <PoolGame online={{ roomId: session.roomId, seat: session.seat, snapshot, connected, sendAction, sendPreview, onLeave: leave }} /> :
         <p style={{ textAlign: "center", padding: 32 }}>Connecting to the practice table…</p>}
     </div>
   );
