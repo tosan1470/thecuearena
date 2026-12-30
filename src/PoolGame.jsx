@@ -512,18 +512,18 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
           onChange(clamp(next, 0, 100));
         }}
         style={{
-          width: 48, height: 190, position: "relative",
+          width: 44, height: 190, position: "relative",
           cursor: disabled ? "default" : pulling ? "grabbing" : "grab", touchAction: "none",
           boxSizing: "border-box", outlineOffset: 4,
         }}>
         {/* Wide rectangular touch target; the visible gauge alone is tapered. */}
         <div aria-hidden="true" style={{
-          position: "absolute", inset: 0, pointerEvents: "none",
+          position: "absolute", inset: "0 6px", pointerEvents: "none",
           background: "linear-gradient(180deg,#d8b75d,#7d622e)",
           clipPath: "polygon(0 0,100% 0,65% 100%,35% 100%)",
         }} />
         <div aria-hidden="true" style={{
-          position: "absolute", inset: "2px 3px 3px",
+          position: "absolute", inset: "2px 9px 3px",
           display: "flex", flexDirection: "column-reverse", gap: 3,
           background: "#12131a", pointerEvents: "none",
           clipPath: "polygon(0 0,100% 0,65% 100%,35% 100%)",
@@ -545,7 +545,7 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
         <div aria-hidden="true" style={{
           position: "absolute", left: "50%", bottom: 178 * pct / 100,
           transform: "translateX(-50%)",
-          width: 19 + 25 * pct / 100, height: 12, boxSizing: "border-box",
+          width: 13 + 17 * pct / 100, height: 12, boxSizing: "border-box",
           background: "linear-gradient(180deg,#f7df91 0%,#b98b36 48%,#785225 100%)",
           border: "1px solid #f1d283", borderRadius: 3, pointerEvents: "none",
           boxShadow: pulling ? "0 0 12px #d4af3788" : "0 2px 5px #0009",
