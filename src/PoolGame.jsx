@@ -429,16 +429,23 @@ function SpinIndicator({ spin, onChange, disabled }) {
   );
 }
 
+// A spring-loaded pull starts at zero, independent of where the meter is grabbed.
+function powerFromPull(startY, currentY, height) {
+  return Math.round(clamp((startY - currentY) / Math.max(1, height), 0, 1) * 100);
+}
+
 function PowerMeter({ pct, disabled, onChange, onRelease }) {
   const activePointer = useRef(null);
+  const [pulling, setPulling] = useState(false);
   const color = pct > 70 ? "#ef4444" : pct > 40 ? "#f59e0b" : "#22c55e";
   const readPower = (e) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    return Math.round(clamp((rect.bottom - e.clientY) / Math.max(1, rect.height), 0, 1) * 100);
+    const pull = activePointer.current;
+    return pull ? powerFromPull(pull.startY, e.clientY, pull.height) : 0;
   };
   const cancel = () => {
     if (activePointer.current === null) return;
     activePointer.current = null;
+    setPulling(false);
     onChange(0);
   };
   return (
@@ -450,7 +457,7 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
       <div style={{ color: "#e8c97a", fontSize: 10, fontWeight: "bold", letterSpacing: 1 }}>POWER</div>
       <div
         role="slider"
-        aria-label="Shot power. Drag up and release to shoot, or adjust with arrow keys and press Enter."
+        aria-label="Spring-loaded shot power. Hold and pull upward, then release to shoot. Or adjust with arrow keys and press Enter."
         aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
         aria-disabled={disabled} tabIndex={disabled ? -1 : 0}
         onPointerDown={(e) => {
@@ -458,24 +465,32 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
           e.preventDefault(); e.stopPropagation();
           e.currentTarget.focus({ preventScroll: true });
           e.currentTarget.setPointerCapture(e.pointerId);
-          activePointer.current = e.pointerId;
-          onChange(readPower(e));
+          activePointer.current = {
+            id: e.pointerId, startY: e.clientY,
+            height: e.currentTarget.getBoundingClientRect().height,
+          };
+          setPulling(true);
+          onChange(0);
         }}
         onPointerMove={(e) => {
-          if (disabled || activePointer.current !== e.pointerId) return;
+          if (disabled || activePointer.current?.id !== e.pointerId) return;
           e.preventDefault(); e.stopPropagation();
           onChange(readPower(e));
         }}
         onPointerUp={(e) => {
-          if (activePointer.current !== e.pointerId) return;
+          if (activePointer.current?.id !== e.pointerId) return;
           e.preventDefault(); e.stopPropagation();
+          const power = readPower(e);
+          const pulled = activePointer.current.startY - e.clientY >= 4;
           activePointer.current = null;
+          setPulling(false);
           const rect = e.currentTarget.getBoundingClientRect();
           const outside = e.clientX < rect.left - 36 || e.clientX > rect.right + 36;
-          if (disabled || outside) { onChange(0); return; }
-          const power = readPower(e);
-          if (power >= MIN_POWER) onRelease(power);
-          else onChange(0);
+          if (disabled || outside || !pulled || power < MIN_POWER) {
+            onChange(0); // click, cancelled pull or return to rest: no shot
+            return;
+          }
+          onRelease(power);
         }}
         onPointerCancel={cancel}
         onLostPointerCapture={cancel}
@@ -498,7 +513,7 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
         }}
         style={{
           width: 60, height: 190, position: "relative",
-          cursor: disabled ? "default" : "ns-resize", touchAction: "none",
+          cursor: disabled ? "default" : pulling ? "grabbing" : "grab", touchAction: "none",
           boxSizing: "border-box", outlineOffset: 4,
         }}>
         {/* Wide rectangular touch target; the visible gauge alone is tapered. */}
@@ -520,14 +535,28 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
               <div key={i} style={{ flex: 1, minHeight: 0, background: "#292b31",
                 overflow: "hidden", position: "relative", pointerEvents: "none" }}>
                 <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: fill + "%",
-                  background: seg, boxShadow: fill ? `0 0 8px ${seg}88` : "none" }} />
+                  background: seg, boxShadow: fill ? `0 0 8px ${seg}88` : "none",
+                  transition: pulling ? "none" : "height 150ms cubic-bezier(.18,.85,.32,1)" }} />
               </div>
             );
           })}
         </div>
+        {/* The grip follows the pull directly and springs back on release. */}
+        <div aria-hidden="true" style={{
+          position: "absolute", left: "50%", bottom: 178 * pct / 100,
+          transform: "translateX(-50%)",
+          width: 24 + 32 * pct / 100, height: 12, boxSizing: "border-box",
+          background: "linear-gradient(180deg,#f7df91 0%,#b98b36 48%,#785225 100%)",
+          border: "1px solid #f1d283", borderRadius: 3, pointerEvents: "none",
+          boxShadow: pulling ? "0 0 12px #d4af3788" : "0 2px 5px #0009",
+          transition: pulling ? "none" : "bottom 170ms cubic-bezier(.16,.85,.29,1.04), width 170ms cubic-bezier(.16,.85,.29,1.04)",
+        }}>
+          <div style={{ position: "absolute", top: 3, left: "25%", right: "25%", height: 4,
+            borderTop: "1px solid #76501e", borderBottom: "1px solid #76501e" }} />
+        </div>
       </div>
       <div style={{ color, fontSize: 14, fontWeight: "bold", minWidth: 38, textAlign: "center" }}>{pct}%</div>
-      <div style={{ fontSize: 9, textAlign: "center", lineHeight: 1.4, color: "#b7aa8d" }}>DRAG UP<br />RELEASE</div>
+      <div style={{ fontSize: 9, textAlign: "center", lineHeight: 1.4, color: "#b7aa8d" }}>PULL UP<br />RELEASE</div>
     </div>
   );
 }
@@ -1501,7 +1530,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
 
       <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 20, color: "#4a4a5a", fontSize: 11, letterSpacing: 1 }}>
         <span>🖱 HOLD and drag around the white ball to aim · release to lock</span>
-        <span>POWER: drag up the meter · release to shoot</span>
+        <span>POWER: pull up the spring grip · release to shoot</span>
         <span>🎯 DRAG the spin dial: top = follow, bottom = draw</span>
         <span>✋ BALL IN HAND: drag the cue ball, release to place</span>
       </div>
