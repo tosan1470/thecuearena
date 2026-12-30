@@ -315,45 +315,46 @@ function TimerRing({ seconds, isActive }) {
 function PlayerPanel({ player, data, isActive, timeLeft, timerRunning }) {
   const accent = player === 1 ? "#e06010" : "#1a4fcc";
   const tColor = timeLeft <= 8 ? "#ef4444" : timeLeft <= 15 ? "#f59e0b" : "#4ade80";
+  const potted = data.rackPotted ?? data.potted;
+  const slots = Math.max(8, potted.length);
+  const ballSize = potted.length > 8 ? 18 : 22;
   return (
     <div style={{ display: "flex", flexDirection: "column", alignItems: "center",
       gap: 4, width: "100%", minWidth: 0, textAlign: "center" }}>
-      <div style={{
-        position: "relative", width: "clamp(64px, 8vw, 82px)", aspectRatio: "1 / 1",
-        borderRadius: "50%", flexShrink: 0,
-        background: `radial-gradient(circle at 42% 25%,${accent}88,#151720 72%)`,
-        border: `1px solid ${isActive ? "#4ade80" : "#564b34"}`,
-        boxShadow: isActive ? "0 0 16px rgba(74,222,128,0.22)" : "0 4px 12px #0006",
-        display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center",
-        boxSizing: "border-box", gap: 1, transition: "border-color 0.3s,box-shadow 0.3s",
-      }}>
-        <div style={{ fontSize: 19, lineHeight: 1.1 }} aria-hidden="true">{player === 1 ? "🧑" : "👤"}</div>
-        <div style={{ fontSize: 21, fontWeight: "bold", lineHeight: 1, color: isActive ? tColor : "#80785e",
-          fontVariantNumeric: "tabular-nums" }}>{isActive ? timeLeft : "—"}</div>
-        {isActive && <div style={{ color: "#c9c4b5", fontSize: 8, lineHeight: 1, letterSpacing: 0.6 }}>SEC</div>}
-        <TimerRing seconds={timeLeft} isActive={isActive && timerRunning} />
+      <div style={{ position: "relative", width: "min(100%, 124px)", aspectRatio: "1 / 1",
+        display: "grid", placeItems: "center", flexShrink: 0 }}>
+        <div style={{
+          position: "relative", width: "60%", aspectRatio: "1 / 1",
+          borderRadius: "50%", flexShrink: 0,
+          background: `radial-gradient(circle at 42% 25%,${accent}88,#151720 72%)`,
+          border: `1px solid ${isActive ? "#4ade80" : "#564b34"}`,
+          boxShadow: isActive ? "0 0 16px rgba(74,222,128,0.22)" : "0 4px 12px #0006",
+          display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "center",
+          boxSizing: "border-box", gap: 1, transition: "border-color 0.3s,box-shadow 0.3s",
+        }}>
+          <div style={{ fontSize: 18, lineHeight: 1.1 }} aria-hidden="true">{player === 1 ? "🧑" : "👤"}</div>
+          <div style={{ fontSize: 20, fontWeight: "bold", lineHeight: 1, color: isActive ? tColor : "#80785e",
+            fontVariantNumeric: "tabular-nums" }}>{isActive ? timeLeft : "—"}</div>
+          {isActive && <div style={{ color: "#c9c4b5", fontSize: 8, lineHeight: 1, letterSpacing: 0.6 }}>SEC</div>}
+          <TimerRing seconds={timeLeft} isActive={isActive && timerRunning} />
+        </div>
+        {/* Balls occupy fixed positions clockwise around the countdown. */}
+        {potted.map((n, i) => {
+          const angle = -Math.PI / 2 + i * 2 * Math.PI / slots;
+          return (
+            <div key={n} title={`Potted ball ${n}`} aria-label={`Potted ball ${n}`} style={{
+              position: "absolute", left: `${50 + 40 * Math.cos(angle)}%`, top: `${50 + 40 * Math.sin(angle)}%`,
+              transform: "translate(-50%, -50%)", zIndex: 1, pointerEvents: "none",
+              transition: "left 0.2s ease, top 0.2s ease",
+            }}>
+              <BallIcon num={n} size={ballSize} />
+            </div>
+          );
+        })}
       </div>
       <div title={data.name} style={{ color: isActive ? "#4ade80" : "#d9cfba", fontWeight: "bold",
         fontSize: 13, maxWidth: "100%", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" }}>{data.name}</div>
-      <div style={{ color: "#a09a89", fontSize: 10, lineHeight: 1.25 }}>{data.type || "unassigned"} · {(data.rackPotted ?? data.potted).length} potted</div>
-    </div>
-  );
-}
-
-function PottedRack({ player, items }) {
-  const accent = player === 1 ? "#e06010" : "#1a4fcc";
-  return (
-    <div aria-label={`Player ${player} potted balls`} style={{
-      display: "flex", flexDirection: "column", alignItems: "center", gap: 7,
-      background: "rgba(0,0,0,0.55)", border: `1px solid ${accent}44`,
-      borderRadius: 10, padding: "9px 5px", width: 70, minHeight: 104, boxSizing: "border-box",
-    }}>
-      <div style={{ color: "#c8b98f", fontSize: 9, fontWeight: "bold", letterSpacing: 0.45, whiteSpace: "nowrap" }}>P{player} POTTED</div>
-      {items.length === 0 ? <div style={{ color: "#686050", fontSize: 13, marginTop: 6 }}>—</div> : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 24px)", gap: 4, justifyContent: "center" }}>
-          {items.map((n) => <BallIcon key={n} num={n} size={24} />)}
-        </div>
-      )}
+      <div style={{ color: "#a09a89", fontSize: 10, lineHeight: 1.25 }}>{data.type || "unassigned"} · {potted.length} potted</div>
     </div>
   );
 }
@@ -1166,6 +1167,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       }
 
       stepPocketDrops(dt) {
+        let indicatorChanged = false;
         for (let i = this.pocketDrops.length - 1; i >= 0; i--) {
           const d = this.pocketDrops[i], b = d.ball;
           d.elapsed += dt;
@@ -1178,8 +1180,10 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           if (fall >= 1) {
             b.setVisible(false);
             this.pocketDrops.splice(i, 1);
+            if (b.num !== 0) indicatorChanged = true;
           }
         }
+        if (indicatorChanged) this.syncRackIndicators();
       }
 
       constrainBall(b) {
@@ -1403,6 +1407,30 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         });
       }
 
+      getPlayerRacks() {
+        // Do not display a ball until its pocket animation has finished.
+        const dropping = new Set(this.pocketDrops.map((d) => d.ball.num));
+        const racks = { 1: [], 2: [] };
+        for (const n of this.pottedAll) {
+          if (dropping.has(n)) continue;
+          const group = groupOf(n);
+          const owner = this.playerType[1] === group ? 1 :
+            this.playerType[2] === group ? 2 : this.pottedBy.get(n);
+          if (owner === 1 || owner === 2) racks[owner].push(n);
+        }
+        return racks;
+      }
+
+      syncRackIndicators() {
+        const racks = this.getPlayerRacks();
+        // Update physical pots immediately without adjudicating or ending the turn.
+        setUi((s) => ({
+          ...s,
+          p1: { ...s.p1, rackPotted: racks[1] },
+          p2: { ...s.p2, rackPotted: racks[2] },
+        }));
+      }
+
       syncScores() {
         const own = (p) => {
           const t = this.playerType[p];
@@ -1410,16 +1438,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
         };
         const neutral = this.playerType[1] ? this.pottedAll.filter((n) => n === 8) : [...this.pottedAll];
         const p1 = own(1), p2 = own(2);
-        // Once groups are assigned, show solids/stripes on their owner's side.
-        // On an open table, display each ball on the side of the shooter.
-        const racks = { 1: [], 2: [] };
-        for (const n of this.pottedAll) {
-          const group = groupOf(n);
-          const owner = this.playerType[1] === group ? 1 :
-            this.playerType[2] === group ? 2 : this.pottedBy.get(n);
-          if (owner === 1 || owner === 2) racks[owner].push(n);
-        }
-        racks[1].sort((a,b) => a-b); racks[2].sort((a,b) => a-b);
+        const racks = this.getPlayerRacks();
         setUi((s) => ({
           ...s,
           p1: { ...s.p1, score: p1.length, potted: p1, rackPotted: racks[1], type: this.playerType[1] },
@@ -1491,7 +1510,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
       fontFamily: "'Georgia','Times New Roman',serif", userSelect: "none", padding: 16,
     }}>
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(66px, 1fr) minmax(92px, 4fr) minmax(66px, 1fr)",
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(92px, 1fr) minmax(62px, 3fr) minmax(92px, 1fr)",
         alignItems: "center", gap: "clamp(6px, 2vw, 20px)", marginBottom: 12,
         width: "100%", maxWidth: 1100 }}>
         <PlayerPanel player={1} data={ui.p1} isActive={ui.turn === 1 && !ui.winner} timeLeft={ui.turn === 1 ? ui.time : TURN_SECONDS} timerRunning={timerRunning} />
@@ -1510,12 +1529,9 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10, width: "100%", maxWidth: 1260 }}>
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
-          <PottedRack player={1} items={ui.p1.rackPotted} />
-          <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked}
-            onChange={(power) => sceneRef.current?.setShotPower(power, ui.controlEpoch)}
-            onRelease={(power) => sceneRef.current?.shootFromMeter(power, ui.controlEpoch)} />
-        </div>
+        <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked}
+          onChange={(power) => sceneRef.current?.setShotPower(power, ui.controlEpoch)}
+          onRelease={(power) => sceneRef.current?.shootFromMeter(power, ui.controlEpoch)} />
 
         <div style={{ flex: "1 1 600px", minWidth: 0, maxWidth: 1000 }}>
           <div style={{ borderRadius: 14, overflow: "hidden", boxShadow: "0 0 50px rgba(0,0,0,0.8),0 0 16px rgba(232,201,122,0.07)", border: "2px solid rgba(232,201,122,0.15)" }}>
@@ -1523,10 +1539,7 @@ export default function PoolGame({ onSubmitResult, match, userId }) {
           </div>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
-          <PottedRack player={2} items={ui.p2.rackPotted} />
-          <SpinIndicator spin={spin} onChange={setSpin} disabled={spinLocked} />
-        </div>
+        <SpinIndicator spin={spin} onChange={setSpin} disabled={spinLocked} />
       </div>
 
       <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 20, color: "#4a4a5a", fontSize: 11, letterSpacing: 1 }}>
