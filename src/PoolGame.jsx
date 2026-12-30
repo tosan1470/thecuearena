@@ -512,7 +512,7 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
           onChange(clamp(next, 0, 100));
         }}
         style={{
-          width: 60, height: 190, position: "relative",
+          width: 48, height: 190, position: "relative",
           cursor: disabled ? "default" : pulling ? "grabbing" : "grab", touchAction: "none",
           boxSizing: "border-box", outlineOffset: 4,
         }}>
@@ -545,7 +545,7 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
         <div aria-hidden="true" style={{
           position: "absolute", left: "50%", bottom: 178 * pct / 100,
           transform: "translateX(-50%)",
-          width: 24 + 32 * pct / 100, height: 12, boxSizing: "border-box",
+          width: 19 + 25 * pct / 100, height: 12, boxSizing: "border-box",
           background: "linear-gradient(180deg,#f7df91 0%,#b98b36 48%,#785225 100%)",
           border: "1px solid #f1d283", borderRadius: 3, pointerEvents: "none",
           boxShadow: pulling ? "0 0 12px #d4af3788" : "0 2px 5px #0009",
