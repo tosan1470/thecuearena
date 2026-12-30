@@ -497,22 +497,34 @@ function PowerMeter({ pct, disabled, onChange, onRelease }) {
           onChange(clamp(next, 0, 100));
         }}
         style={{
-          width: 44, height: 190, display: "flex", flexDirection: "column-reverse", gap: 3,
+          width: 60, height: 190, position: "relative",
           cursor: disabled ? "default" : "ns-resize", touchAction: "none",
-          border: "1px solid #51432a", borderRadius: 6, background: "#12131a", padding: 3,
           boxSizing: "border-box", outlineOffset: 4,
         }}>
-        {Array.from({ length: 10 }, (_, i) => {
-          const fill = clamp((pct - i * 10) / 10, 0, 1) * 100;
-          const seg = i >= 7 ? "#ef4444" : i >= 4 ? "#f59e0b" : "#22c55e";
-          return (
-            <div key={i} style={{ flex: 1, minHeight: 0, borderRadius: 2, background: "#292b31",
-              overflow: "hidden", position: "relative", pointerEvents: "none" }}>
-              <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: fill + "%",
-                background: seg, boxShadow: fill ? `0 0 8px ${seg}88` : "none" }} />
-            </div>
-          );
-        })}
+        {/* Wide rectangular touch target; the visible gauge alone is tapered. */}
+        <div aria-hidden="true" style={{
+          position: "absolute", inset: 0, pointerEvents: "none",
+          background: "linear-gradient(180deg,#d8b75d,#7d622e)",
+          clipPath: "polygon(0 0,100% 0,65% 100%,35% 100%)",
+        }} />
+        <div aria-hidden="true" style={{
+          position: "absolute", inset: "2px 3px 3px",
+          display: "flex", flexDirection: "column-reverse", gap: 3,
+          background: "#12131a", pointerEvents: "none",
+          clipPath: "polygon(0 0,100% 0,65% 100%,35% 100%)",
+        }}>
+          {Array.from({ length: 10 }, (_, i) => {
+            const fill = clamp((pct - i * 10) / 10, 0, 1) * 100;
+            const seg = i >= 7 ? "#ef4444" : i >= 4 ? "#f59e0b" : "#22c55e";
+            return (
+              <div key={i} style={{ flex: 1, minHeight: 0, background: "#292b31",
+                overflow: "hidden", position: "relative", pointerEvents: "none" }}>
+                <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: fill + "%",
+                  background: seg, boxShadow: fill ? `0 0 8px ${seg}88` : "none" }} />
+              </div>
+            );
+          })}
+        </div>
       </div>
       <div style={{ color, fontSize: 14, fontWeight: "bold", minWidth: 38, textAlign: "center" }}>{pct}%</div>
       <div style={{ fontSize: 9, textAlign: "center", lineHeight: 1.4, color: "#b7aa8d" }}>DRAG UP<br />RELEASE</div>
