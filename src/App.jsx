@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import logo from "./assets/logo.png";
 import PoolGame from "./PoolGame";
 import GamePage from "./GamePage";
+import PasswordReset from "./PasswordReset";
 import { Routes, Route } from "react-router-dom";
 
 import {
@@ -71,6 +72,7 @@ export default function App() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [dob, setDob] = useState("");
   const [isSignUpMode, setIsSignUpMode] = useState(false);
+  const [showResetForm, setShowResetForm] = useState(false);
   const [agreedToS, setAgreedToS]       = useState(false);
   const [agreedPP, setAgreedPP]         = useState(false);
   const [modalContent, setModalContent] = useState(null);
@@ -613,6 +615,11 @@ export default function App() {
                   width: isMobile ? "100%" : "400px", boxSizing: "border-box",
                   boxShadow: "0 0 30px rgba(56,189,248,0.2)", border: "1px solid #334155",
                 }}>
+                  {showResetForm ? (
+                    <PasswordReset auth={auth} email={email} setEmail={setEmail} inputStyle={inputStyle}
+                      onBack={() => { setShowResetForm(false); setIsSignUpMode(false); }} />
+                  ) : (
+                    <>
                   {/* Tab toggle */}
                   <div style={{ display: "flex", marginBottom: "24px", borderRadius: "10px", overflow: "hidden", border: "1px solid #334155" }}>
                     <button onClick={() => setIsSignUpMode(false)} style={{
@@ -626,18 +633,27 @@ export default function App() {
                   </div>
 
                   <div style={{ marginBottom: "12px" }}>
-                    <label style={{ display: "block", color: "#94a3b8", fontSize: "12px", marginBottom: "5px" }}>EMAIL</label>
-                    <input type="email" placeholder="you@example.com" value={email}
+                    <label htmlFor="auth-email" style={{ display: "block", color: "#94a3b8", fontSize: "12px", marginBottom: "5px" }}>EMAIL</label>
+                    <input id="auth-email" type="email" autoComplete="email" placeholder="you@example.com" value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       style={{ ...inputStyle, width: "100%", marginRight: 0 }} />
                   </div>
 
                   <div style={{ marginBottom: "12px" }}>
-                    <label style={{ display: "block", color: "#94a3b8", fontSize: "12px", marginBottom: "5px" }}>PASSWORD</label>
-                    <input type="password" placeholder="Min. 6 characters" value={password}
+                    <label htmlFor="auth-password" style={{ display: "block", color: "#94a3b8", fontSize: "12px", marginBottom: "5px" }}>PASSWORD</label>
+                    <input id="auth-password" type="password" autoComplete={isSignUpMode ? "new-password" : "current-password"} placeholder="Min. 6 characters" value={password}
                       onChange={(e) => setPassword(e.target.value)}
                       style={{ ...inputStyle, width: "100%", marginRight: 0 }} />
                   </div>
+
+                  {!isSignUpMode && (
+                    <div style={{ textAlign: "right", marginBottom: "12px" }}>
+                      <button type="button" onClick={() => setShowResetForm(true)} style={{
+                        background: "transparent", border: "none", padding: "4px 0",
+                        color: "#7dd3fc", fontSize: "13px", fontWeight: "bold", cursor: "pointer",
+                      }}>Forgot password?</button>
+                    </div>
+                  )}
 
                   {isSignUpMode && (
                     <>
@@ -713,6 +729,8 @@ export default function App() {
                       : <>New here?{" "}<span onClick={() => setIsSignUpMode(true)} style={{ color: "#22c55e", cursor: "pointer" }}>Create an account</span></>
                     }
                   </p>
+                    </>
+                  )}
                 </div>
               </div>
 
