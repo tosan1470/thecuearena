@@ -184,4 +184,228 @@ test("waiting screen renders the remote cue and power without allowing input or 
   assert.equal(view.remoteAim,null);
   assert.equal(sent,1);
   await new Promise(resolve=>setImmediate(resolve));
+  // A spectator observes either player but can never preview or submit controls.
+  net.seat=null;net.spectator=true;net.snapshot=game.snapshot("TEST",5,2);
+  view.networkStep(1/60);
+  assert.equal(view.canAim(),false);
+  game.act(2,{type:"aim",epoch:game.controlEpoch,angle:-.4,power:45},80);
+  net.snapshot=game.snapshot("TEST",6,2);
+  for(let i=0;i<30;i++)view.networkStep(1/60);
+  assert.equal(ui.power,45);
+  assert.equal(view.setShotPower(100,game.controlEpoch),false);
+  assert.equal(view.shootFromMeter(100,game.controlEpoch),false);
+  view.sendNetworkAction({type:"shoot",epoch:game.controlEpoch});
+  assert.equal(sent,1);
+  game.startTurn(1,"Ball in hand",{ballInHand:true});
+  net.snapshot=game.snapshot("TEST",7,2);view.networkStep(1/60);
+  assert.equal(view.canAim(),false);
+  const x=view.cueBall.x;
+  view.onDown({x:x+100,y:view.cueBall.y,id:1});
+  assert.equal(view.cueBall.x,x);
+  assert.equal(sent,1);
+});
+
+test("invited spectators never occupy player seats, see shared live state, and can stop watching", async () => {
+  let now = 100000;
+  const api = createPracticeApi({ now: () => now, autoTick: false });
+  const server = createServer((req,res) => api.middleware(req,res));
+  await new Promise(resolve => server.listen(0,"127.0.0.1",resolve));
+  const base = "http://127.0.0.1:" + server.address().port + "/api/practice/rooms";
+  const call = async (path, token, body) => {
+    const res = await fetch(base+path,{method: body===undefined?"GET":"POST",headers:{
+      ...(token?{Authorization:"Bearer "+token}:{}),...(body!==undefined?{"Content-Type":"application/json"}:{})},
+      ...(body!==undefined?{body:JSON.stringify(body)}:{})});
+    return {status:res.status,data:await res.json()};
+  };
+  const abort = new AbortController();
+  let reader;
+  try {
+    const one=(await call("",null,{})).data;
+    const path="/"+one.roomId;
+    const watched=await call(path+"/watch",null,{});
+    assert.equal(watched.status,200);
+    const viewer=watched.data;
+    assert.equal(viewer.role,"spectator");assert.equal(viewer.seat,null);
+    assert.notEqual(viewer.token,one.token);
+    assert.equal(viewer.snapshot.players,1);
+    assert.equal(viewer.snapshot.phase,"waiting");
+    assert.equal(viewer.snapshot.spectatorCount,1);
+    const two=(await call(path+"/join",null,{})).data;
+    assert.equal(two.seat,2);
+    assert.equal(two.snapshot.players,2);
+    assert.equal(two.snapshot.phase,"ready");
+    assert.equal(two.snapshot.spectatorCount,1);
+    assert.equal((await call(path+"/join",null,{})).status,409);
+    const stream=await fetch(base+path+"/events",{headers:{Authorization:"Bearer "+viewer.token},signal:abort.signal});
+    assert.equal(stream.status,200);
+    reader=stream.body.getReader();
+    let pending="";
+    const decode=new TextDecoder();
+    async function frame(predicate) {
+      while (true) {
+        const cut=pending.indexOf("\n\n");
+        if(cut>=0){
+          const frame=pending.slice(0,cut);pending=pending.slice(cut+2);
+          if(frame.startsWith("data: ")) {
+            const snap=JSON.parse(frame.slice(6));
+            if(predicate(snap))return snap;
+          }
+        }else{
+          const r=await reader.read();
+          assert.equal(r.done,false);
+          pending+=decode.decode(r.value,{stream:true});
+        }
+      }
+    }
+    await frame(snap=>snap.phase==="ready");
+    const epoch=two.snapshot.controlEpoch;
+    const aim={type:"aim",epoch,angle:.24,power:85};
+    const shot={type:"shoot",epoch,angle:0,power:100,spin:{x:0,y:0}};
+    for(const action of [aim,shot,{type:"place",epoch,x:295,y:300}]) {
+      assert.equal((await call(path+"/action",viewer.token,action)).status,403);
+    }
+    const validAim=await call(path+"/action",one.token,aim);
+    assert.equal(validAim.status,200);
+    const aimed=await frame(snap=>snap.aimPreview?.power===85);
+    assert.deepEqual(aimed.balls,validAim.data.balls);
+    assert.equal(aimed.turn,1);
+    assert.equal((await call(path+"/action",one.token,shot)).status,200);
+    await frame(snap=>snap.phase==="moving");
+    for(let i=0;i<1800;i++){now+=16.6667;api.tick();if(i%30===0&&(await call(path+"/state",viewer.token)).data.phase!=="moving")break;}
+    const a=(await call(path+"/state",one.token)).data;
+    const b=(await call(path+"/state",two.token)).data;
+    const v=(await call(path+"/state",viewer.token)).data;
+    assert.notEqual(v.phase,"moving");
+    assert.deepEqual(a,v);assert.deepEqual(b,v); // Same immutable frame, no extra poll broadcasts.
+    assert.equal(v.spectatorCount,1);
+    assert.equal((await call(path+"/leave",one.token,{})).status,403);
+    assert.equal((await call(path+"/leave",viewer.token,{})).data.spectatorCount,0);
+    assert.equal((await call(path+"/state",viewer.token)).status,401);
+    assert.equal((await call(path+"/state",one.token)).data.players,2);
+    // Refresh/reconnect uses the original seat token even with a full room.
+    assert.equal((await call(path+"/state",two.token)).status,200);
+    assert.equal((await call(path+"/join",null,{})).status,409);
+    const returning=(await call(path+"/watch",null,{})).data;
+    assert.equal(returning.snapshot.spectatorCount,1);
+    now+=15001; api.tick();
+    assert.equal((await call(path+"/state",one.token)).data.spectatorCount,0);
+    assert.equal((await call(path+"/state",returning.token)).data.spectatorCount,1);
+    now+=120001;api.tick();
+    assert.equal((await call(path+"/state",returning.token)).status,401);
+  } finally {
+    abort.abort();if(reader) await reader.cancel().catch(()=>{});
+    api.close();server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));
+  }
+});
+
+test("room chat validates sender, caps history, and synchronizes messages without affecting play", async () => {
+  let now = 100000;
+  const api=createPracticeApi({now:()=>now,autoTick:false});
+  const server=createServer((req,res)=>api.middleware(req,res));
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const base="http://127.0.0.1:"+server.address().port+"/api/practice/rooms";
+  const call=async(path,token,body)=>{
+    const r=await fetch(base+path,{method:body===undefined?"GET":"POST",
+      headers:{...(token?{Authorization:"Bearer "+token}:{}),...(body!==undefined?{"Content-Type":"application/json"}:{})},
+      ...(body!==undefined?{body:JSON.stringify(body)}:{})});
+    return {status:r.status,data:await r.json()};
+  };
+  try {
+    const one=(await call("",null,{})).data;
+    const path="/"+one.roomId;
+    const two=(await call(path+"/join",null,{})).data;
+    const viewer=(await call(path+"/watch",null,{})).data;
+    const initial=two.snapshot;
+    assert.equal((await call(path+"/chat",viewer.token,{message:"not allowed"})).status,403);
+    assert.equal((await call(path+"/chat","bad",{message:"not allowed"})).status,401);
+    for(const message of [" ","a".repeat(241),"line\nbreak",null]) {
+      assert.equal((await call(path+"/chat",one.token,{message})).status,400);
+    }
+    const sent=await call(path+"/chat",two.token,{message:"  Nice break!  ",seat:1});
+    assert.equal(sent.status,200);
+    assert.deepEqual(sent.data.chat,[{id:1,seat:2,message:"Nice break!",time:now}]);
+    assert.deepEqual(sent.data.balls,initial.balls);
+    assert.equal(sent.data.controlEpoch,initial.controlEpoch);
+    assert.equal(sent.data.turn,initial.turn);
+    assert.equal((await call(path+"/chat",two.token,{message:"Too soon"})).status,429);
+    assert.equal((await call(path+"/chat",one.token,{message:"Thanks!"})).status,200);
+    const first=(await call(path+"/state",one.token)).data;
+    assert.deepEqual((await call(path+"/state",viewer.token)).data.chat,first.chat);
+    for(let i=0;i<45;i++){
+      now+=1000;
+      assert.equal((await call(path+"/chat",one.token,{message:"Message "+i})).status,200);
+    }
+    const final=(await call(path+"/state",viewer.token)).data;
+    assert.equal(final.chat.length,40);
+    assert.equal(final.chat[0].message,"Message 5");
+    assert.equal(final.chat.at(-1).message,"Message 44");
+    assert.equal(final.chat.at(-1).seat,1);
+    assert.equal(JSON.stringify(final).includes(viewer.token),false);
+    // A different room cannot see the chat or use these credentials.
+    const other=(await call("",null,{})).data;
+    assert.deepEqual(other.snapshot.chat,[]);
+    assert.equal((await call("/"+other.roomId+"/state",one.token)).status,401);
+  } finally {
+    api.close();server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));
+  }
+});
+
+test("camera sharing is explicit, seat-bound, read-only for viewers, and stores only the newest short-lived frame", async () => {
+  let now=100000;
+  const api=createPracticeApi({now:()=>now,autoTick:false});
+  const server=createServer((req,res)=>api.middleware(req,res));
+  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
+  const base="http://127.0.0.1:"+server.address().port+"/api/practice/rooms";
+  const call=async(path,token,body)=>{
+    const r=await fetch(base+path,{method:body===undefined?"GET":"POST",
+      headers:{...(token?{Authorization:"Bearer "+token}:{}),...(body!==undefined?{"Content-Type":"application/json"}:{})},
+      ...(body!==undefined?{body:JSON.stringify(body)}:{})});
+    return {status:r.status,data:await r.json()};
+  };
+  // Synthetic JPEG envelopes, never real player photos.
+  const image="data:image/jpeg;base64,"+Buffer.from([255,216,10,255,217]).toString("base64");
+  const image2="data:image/jpeg;base64,"+Buffer.from([255,216,11,255,217]).toString("base64");
+  try {
+    const one=(await call("",null,{})).data;
+    const path="/"+one.roomId+"/camera";
+    const two=(await call("/"+one.roomId+"/join",null,{})).data;
+    const viewer=(await call("/"+one.roomId+"/watch",null,{})).data;
+    assert.equal((await call(path,null)).status,401);
+    assert.deepEqual((await call(path,viewer.token)).data,{1:{live:false,id:0},2:{live:false,id:0}});
+    assert.equal((await call(path,viewer.token,{type:"start"})).status,403);
+    const started=(await call(path,one.token,{type:"start"})).data;
+    assert.equal((await call(path,viewer.token)).data[1].live,false);
+    assert.equal((await call(path,two.token,{type:"stop",generation:started.generation})).status,409);
+    assert.equal((await call(path,one.token,{type:"frame",generation:started.generation,image:"data:image/svg+xml;base64,AAAA"})).status,400);
+    const frame=(await call(path,one.token,{type:"frame",generation:started.generation,image})).data;
+    assert.ok(frame.id>0);
+    const watched=(await call(path,viewer.token)).data;
+    assert.deepEqual(watched[1],{live:true,id:frame.id,image});
+    assert.deepEqual(watched[2],{live:false,id:0});
+    assert.deepEqual((await call(path+"?p1="+frame.id,viewer.token)).data[1],{live:true,id:frame.id});
+    assert.equal((await call(path,viewer.token,{type:"frame",generation:started.generation,image})).status,403);
+    assert.equal((await call(path,one.token,{type:"frame",generation:started.generation,image})).status,429);
+    now+=200;api.tick();
+    const update=(await call(path,one.token,{type:"frame",generation:started.generation,image:image2})).data;
+    assert.ok(update.id>frame.id);
+    assert.equal((await call(path,viewer.token)).data[1].image,image2);
+    const state=(await call("/"+one.roomId+"/state",viewer.token)).data;
+    assert.equal(JSON.stringify(state).includes(image2),false);
+    assert.equal(JSON.stringify(state).includes(started.generation),false);
+    const started2=(await call(path,two.token,{type:"start"})).data;
+    assert.equal((await call(path,two.token,{type:"frame",generation:started2.generation,image})).status,200);
+    assert.equal((await call(path,viewer.token)).data[2].live,true);
+    assert.equal((await call(path,one.token,{type:"stop",generation:started.generation})).status,200);
+    assert.equal((await call(path,viewer.token)).data[1].live,false);
+    assert.equal((await call(path,viewer.token)).data[2].live,true);
+    assert.equal((await call(path,one.token,{type:"frame",generation:started.generation,image})).status,409);
+    const newStart=(await call(path,one.token,{type:"start"})).data;
+    assert.notEqual(newStart.generation,started.generation);
+    assert.equal((await call(path,one.token,{type:"stop",generation:started.generation})).status,409);
+    assert.equal((await call(path,one.token,{type:"frame",generation:newStart.generation,image})).status,200);
+    now+=4501;api.tick();
+    assert.deepEqual((await call(path,viewer.token)).data,{1:{live:false,id:0},2:{live:false,id:0}});
+  } finally {
+    api.close();server.closeAllConnections?.();await new Promise(resolve=>server.close(resolve));
+  }
 });

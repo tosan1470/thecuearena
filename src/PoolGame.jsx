@@ -309,7 +309,7 @@ function powerFromPull(startY, currentY, height) {
   return Math.round(clamp((startY - currentY) / Math.max(1, height), 0, 1) * 100);
 }
 
-function PowerMeter({ pct, disabled, watching = false, onChange, onRelease }) {
+function PowerMeter({ pct, disabled, watching = false, compact = false, onChange, onRelease }) {
   const activePointer = useRef(null);
   const [pulling, setPulling] = useState(false);
   const color = pct > 70 ? "#ef4444" : pct > 40 ? "#f59e0b" : "#22c55e";
@@ -327,12 +327,12 @@ function PowerMeter({ pct, disabled, watching = false, onChange, onRelease }) {
     <div style={{
       display: "flex", flexDirection: "column", alignItems: "center", gap: 8, padding: "12px 8px",
       background: "rgba(0,0,0,0.55)", border: "1px solid rgba(232,201,122,0.25)", borderRadius: 12,
-      flexShrink: 0, opacity: disabled && !watching ? 0.5 : 1,
+      flexShrink: 0, order: compact ? 2 : 0, opacity: disabled && !watching ? 0.5 : 1,
     }}>
       <div style={{ color: "#e8c97a", fontSize: 10, fontWeight: "bold", letterSpacing: 1 }}>POWER</div>
       <div
         role="slider"
-        aria-label={watching ? "Opponent’s shot power (view only)" : "Spring-loaded shot power. Hold and pull upward, then release to shoot. Or adjust with arrow keys and press Enter."}
+        aria-label={watching ? "Active player’s shot power (view only)" : "Spring-loaded shot power. Hold and pull upward, then release to shoot. Or adjust with arrow keys and press Enter."}
         aria-orientation="vertical" aria-valuemin={0} aria-valuemax={100} aria-valuenow={pct}
         aria-disabled={disabled} tabIndex={disabled ? -1 : 0}
         onPointerDown={(e) => {
@@ -387,7 +387,7 @@ function PowerMeter({ pct, disabled, watching = false, onChange, onRelease }) {
           onChange(clamp(next, 0, 100));
         }}
         style={{
-          width: 44, height: 190, position: "relative",
+          width: 44, height: compact ? 110 : 190, position: "relative",
           cursor: disabled ? "default" : pulling ? "grabbing" : "grab", touchAction: "none",
           boxSizing: "border-box", outlineOffset: 4,
         }}>
@@ -418,7 +418,7 @@ function PowerMeter({ pct, disabled, watching = false, onChange, onRelease }) {
         </div>
         {/* The grip follows the pull directly and springs back on release. */}
         <div aria-hidden="true" style={{
-          position: "absolute", left: "50%", bottom: 178 * pct / 100,
+          position: "absolute", left: "50%", bottom: (compact ? 98 : 178) * pct / 100,
           transform: "translateX(-50%)",
           width: 13 + 17 * pct / 100, height: 12, boxSizing: "border-box",
           background: "linear-gradient(180deg,#f7df91 0%,#b98b36 48%,#785225 100%)",
@@ -489,6 +489,13 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
   const spinRef = useRef({ x: 0, y: 0 });
   const submittedRef = useRef(false);
 
+  const [compact, setCompact] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 680px)").matches);
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 680px)");
+    const update = () => setCompact(mq.matches);
+    mq.addEventListener?.("change", update);
+    return () => mq.removeEventListener?.("change", update);
+  }, []);
   const [session, setSession] = useState(0);
   const [ui, setUi] = useState(() => makeUi(match));
   const [spin, setSpinState] = useState({ x: 0, y: 0 });
@@ -755,7 +762,7 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
       canAim() {
         if (this.onlineMode) {
           const net = onlineRef.current;
-          return !!net?.connected && !this.netPending && this.currentPlayer === net.seat &&
+          return !!net?.connected && !net.spectator && !this.netPending && this.currentPlayer === net.seat &&
             (this.netPhase === "ready" || this.netPhase === "placing") && this.cueBall.active;
         }
         return !this.winner && !this.shooting && !this.cueAnimating && this.cueBall.active;
@@ -992,7 +999,7 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
         const changed = first || previousPhase !== snap.phase || previousEpoch !== snap.controlEpoch || force;
         this.netSeq = Math.max(this.netSeq, snap.seq);
         this.netPhase = snap.phase;
-        const mine = snap.turn === onlineRef.current?.seat;
+        const mine = !onlineRef.current?.spectator && snap.turn === onlineRef.current?.seat;
         if (this.netPending && (this.netPending.epoch !== snap.controlEpoch ||
             this.netPending.phase !== snap.phase || force)) this.netPending = null;
         this.currentPlayer = snap.turn;
@@ -1123,7 +1130,7 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
 
       sendNetworkAction(action) {
         const net = onlineRef.current;
-        if (!net?.connected || this.netPending) return;
+        if (!net?.connected || net.spectator || !net.sendAction || this.netPending) return;
         const pending = { epoch: action.epoch, phase: this.netPhase, type: action.type };
         this.netPending = pending;
         this.finishAim();
@@ -1287,14 +1294,16 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
   };
 
   // ── Render ────────────────────────────────────────────────────────────────
-  const onlineLocked = !!online && (!online.connected || online.seat !== ui.turn ||
+  const spectator = !!online?.spectator;
+  const compactOnline = !!online && compact;
+  const onlineLocked = !!online && (spectator || !online.connected || online.seat !== ui.turn ||
     online.snapshot?.phase === "waiting" || online.snapshot?.phase === "finished" || online.snapshot?.phase === "moving");
   const timerRunning = !ui.winner && !ui.ballsMoving && (!online || online.snapshot?.phase !== "waiting");
   const spinLocked = onlineLocked || ui.ballsMoving || !!ui.winner || ui.placing;
 
   return (
     <div style={{
-      minHeight: "100vh", background: "linear-gradient(160deg,#0d1117 0%,#12151e 100%)",
+      minHeight: online ? "auto" : "100vh", background: "linear-gradient(160deg,#0d1117 0%,#12151e 100%)",
       display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center",
       fontFamily: "'Georgia','Times New Roman',serif", userSelect: "none", padding: 16,
     }}>
@@ -1317,25 +1326,27 @@ export default function PoolGame({ onSubmitResult, match, userId, online = null 
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 10, width: "100%", maxWidth: 1260 }}>
-        <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked}
-          watching={!!online && online.seat !== ui.turn && online.snapshot?.phase === "ready"}
+        <PowerMeter key={ui.controlEpoch} pct={ui.power} disabled={spinLocked} compact={compactOnline}
+          watching={spectator || (!!online && online.seat !== ui.turn && online.snapshot?.phase === "ready")}
           onChange={(power) => sceneRef.current?.setShotPower(power, ui.controlEpoch)}
           onRelease={(power) => sceneRef.current?.shootFromMeter(power, ui.controlEpoch)} />
 
-        <div style={{ flex: "1 1 600px", minWidth: 0, maxWidth: 1000 }}>
+        <div style={{ flex: compactOnline ? "1 1 100%" : "1 1 600px", minWidth: 0, maxWidth: 1000, order: compactOnline ? 1 : 0 }}>
           <div style={{ borderRadius: 14, overflow: "hidden", boxShadow: "0 0 50px rgba(0,0,0,0.8),0 0 16px rgba(232,201,122,0.07)", border: "2px solid rgba(232,201,122,0.15)" }}>
             <div ref={mountRef} style={{ width: "100%", aspectRatio: "1000 / 600", touchAction: "none" }} />
           </div>
         </div>
 
-        <SpinIndicator spin={spin} onChange={setSpin} disabled={spinLocked} />
+        {!spectator && <div style={{ order: compactOnline ? 3 : 0 }}><SpinIndicator spin={spin} onChange={setSpin} disabled={spinLocked} /></div>}
       </div>
 
-      <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 20, color: "#4a4a5a", fontSize: 11, letterSpacing: 1 }}>
-        <span>🖱 HOLD and drag around the white ball to aim · release to lock</span>
-        <span>POWER: pull up the spring grip · release to shoot</span>
-        <span>🎯 DRAG the spin dial: top = follow, bottom = draw</span>
-        <span>✋ BALL IN HAND: drag the cue ball, release to place</span>
+      <div style={{ marginTop: 10, display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 20, color: online ? "#b7aa8d" : "#4a4a5a", fontSize: 11, letterSpacing: 1 }}>
+        {spectator ? <span style={{ color: "#b7aa8d" }}>Live table · Aim, shots, score and countdown are synchronized. Viewing only.</span> : <>
+          <span>🖱 HOLD and drag around the white ball to aim · release to lock</span>
+          <span>POWER: pull up the spring grip · release to shoot</span>
+          <span>🎯 DRAG the spin dial: top = follow, bottom = draw</span>
+          <span>✋ BALL IN HAND: drag the cue ball, release to place</span>
+        </>}
       </div>
 
       {ui.winner && (

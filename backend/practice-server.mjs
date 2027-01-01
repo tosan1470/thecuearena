@@ -219,16 +219,27 @@ Object.assign(PracticeMatch.prototype, poolModel);
 const PREFIX = "/api/practice/rooms";
 const ROOM_TTL = 60 * 60 * 1000;
 const MAX_ROOMS = 24;
+const MAX_SPECTATORS = 20;
+const WATCH_ACTIVE_MS = 15000;
+const WATCH_TOKEN_TTL = 120000;
+const MAX_CHAT_MESSAGES = 40;
+const MAX_CHAT_LENGTH = 240;
+const CHAT_COOLDOWN_MS = 1000;
+// Free-practice preview only: one small, ephemeral JPEG per opted-in player.
+// Frames are separate from the game stream, never stored in chat or on disk.
+const CAMERA_FRAME_TTL = 4500;
+const CAMERA_FRAME_MAX = 64000;
+const CAMERA_FRAME_INTERVAL = 150;
 const token = () => randomBytes(24).toString("hex");
 function json(res, status, data) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
   res.end(JSON.stringify(data));
 }
-async function body(req) {
+async function body(req, max = 8192) {
   let data = "";
   for await (const chunk of req) {
     data += chunk;
-    if (data.length > 8192) throw failure("Request too large", 413);
+    if (data.length > max) throw failure("Request too large", 413);
   }
   try { return data ? JSON.parse(data) : {}; }
   catch { throw failure("Invalid JSON", 400); }
@@ -236,15 +247,33 @@ async function body(req) {
 function authenticate(req, room) {
   const auth = req.headers.authorization || "";
   const key = auth.startsWith("Bearer ") ? auth.slice(7) : "";
-  for (const seat of [1, 2]) if (key && key === room.tokens[seat]) return seat;
+  for (const seat of [1, 2]) if (key && key === room.tokens[seat]) return { role: "player", seat, key };
+  if (key && room.watchers.has(key)) return { role: "spectator", seat: null, key };
   throw failure("Invalid room session", 401);
 }
 
 export function createPracticeApi({ now = Date.now, autoTick = true } = {}) {
   const rooms = new Map();
   let timer = null;
+  function isWatching(room, key, t) {
+    const watcher = room.watchers.get(key);
+    return !!watcher && (t - watcher.lastSeen <= WATCH_ACTIVE_MS ||
+      [...room.streams].some((stream) => stream.key === key && !stream.res.destroyed));
+  }
+  function pruneWatchers(room, t) {
+    for (const [key, watcher] of room.watchers) {
+      if (t - watcher.lastSeen > WATCH_TOKEN_TTL && !isWatching(room, key, t)) room.watchers.delete(key);
+    }
+  }
+  function watcherCount(room, t) {
+    return [...room.watchers.keys()].filter((key) => isWatching(room, key, t)).length;
+  }
   function publish(room) {
-    const snap = room.match.snapshot(room.id, ++room.seq, room.tokens[2] ? 2 : 1);
+    const snap = {
+      ...room.match.snapshot(room.id, ++room.seq, room.tokens[2] ? 2 : 1),
+      spectatorCount: watcherCount(room, now()),
+      chat: room.chat.slice(),
+    };
     room.latest = snap;
     room.lastPublish = now();
     const packet = "data: " + JSON.stringify(snap) + "\n\n";
@@ -254,16 +283,24 @@ export function createPracticeApi({ now = Date.now, autoTick = true } = {}) {
     }
     return snap;
   }
+  function stepRoom(room, t) {
+    pruneWatchers(room, t);
+    for (const camera of room.cameras.values()) {
+      if (t - camera.lastSeen > CAMERA_FRAME_TTL) camera.image = null;
+    }
+    const previous = room.match.phase;
+    room.match.advance(t);
+    const fast = previous === "moving" || room.match.phase === "moving";
+    if (room.match.phase !== room.latest.phase || room.match.controlEpoch !== room.latest.controlEpoch ||
+        room.match.time !== room.latest.time || watcherCount(room, t) !== room.latest.spectatorCount ||
+        (fast && t - room.lastPublish >= 28) || t - room.lastPublish >= 1000) publish(room);
+    return room.latest;
+  }
   function tick() {
     const t = now();
     for (const [id, room] of rooms) {
       if (!room.streams.size && t - room.lastSeen > ROOM_TTL) { rooms.delete(id); continue; }
-      const previous = room.match.phase;
-      room.match.advance(t);
-      const fast = previous === "moving" || room.match.phase === "moving";
-      if (room.match.phase !== room.latest.phase || room.match.controlEpoch !== room.latest.controlEpoch ||
-          room.match.time !== room.latest.time || (fast && t - room.lastPublish >= 28) ||
-          t - room.lastPublish >= 1000) publish(room);
+      stepRoom(room, t);
     }
   }
   if (autoTick) {
@@ -279,44 +316,134 @@ export function createPracticeApi({ now = Date.now, autoTick = true } = {}) {
         let id;
         do { id = randomBytes(4).toString("hex").slice(0, 6).toUpperCase(); } while (rooms.has(id));
         const room = { id, tokens: { 1: token(), 2: null }, match: new PracticeMatch(now()),
-          seq: 0, latest: null, lastSeen: now(), lastPublish: 0, streams: new Set() };
+          seq: 0, latest: null, lastSeen: now(), lastPublish: 0, streams: new Set(),
+          watchers: new Map(), chat: [], nextChatId: 0, chatLastSent: new Map(), cameras: new Map(), cameraSeq: 0 };
         rooms.set(id, room);
         return json(res, 201, { roomId: id, seat: 1, token: room.tokens[1], snapshot: publish(room) });
       }
-      const route = url.pathname.match(/^\/api\/practice\/rooms\/([A-Fa-f0-9]{6})\/(join|events|state|action)$/);
+      const route = url.pathname.match(/^\/api\/practice\/rooms\/([A-Fa-f0-9]{6})\/(join|watch|leave|events|state|action|chat|camera)$/);
       if (!route) throw failure("Unknown practice endpoint", 404);
       const room = rooms.get(route[1].toUpperCase());
       if (!room) throw failure("Room not found or expired. Create a new practice room.", 404);
-      room.lastSeen = now();
       const action = route[2];
+      pruneWatchers(room, now());
       if (action === "join" && req.method === "POST") {
         if (room.tokens[2]) throw failure("This room already has two players");
         room.tokens[2] = token();
+        room.lastSeen = now();
         room.match.begin(now());
         return json(res, 200, { roomId: room.id, seat: 2, token: room.tokens[2], snapshot: publish(room) });
       }
-      const seat = authenticate(req, room);
-      if (action === "state" && req.method === "GET") {
-        room.match.advance(now());
+      // Watching does not occupy either player seat and cannot begin a match.
+      if (action === "watch" && req.method === "POST") {
+        if (room.watchers.size >= MAX_SPECTATORS) throw failure("Spectator capacity reached", 429);
+        const key = token();
+        room.lastSeen = now();
+        room.watchers.set(key, { lastSeen: room.lastSeen });
+        return json(res, 200, { roomId: room.id, role: "spectator", seat: null, token: key, snapshot: publish(room) });
+      }
+      const { role, seat, key } = authenticate(req, room);
+      room.lastSeen = now();
+      if (role === "spectator") room.watchers.get(key).lastSeen = room.lastSeen;
+      if (action === "leave" && req.method === "POST") {
+        if (role !== "spectator") throw failure("Only spectator sessions may be revoked here", 403);
+        room.watchers.delete(key);
+        for (const stream of room.streams) {
+          if (stream.key !== key) continue;
+          room.streams.delete(stream);
+          stream.res.end();
+        }
         return json(res, 200, publish(room));
       }
+      if (action === "state" && req.method === "GET") {
+        // Polling clients reuse the last authoritative frame between ticks,
+        // instead of broadcasting an extra frame for each spectator poll.
+        return json(res, 200, stepRoom(room, now()));
+      }
       if (action === "action" && req.method === "POST") {
+        if (role !== "player") throw failure("Spectators cannot control the table", 403);
         const input = await body(req);
         room.match.act(seat, input, now());
         return json(res, 200, publish(room));
       }
+      if (action === "chat" && req.method === "POST") {
+        if (role !== "player") throw failure("Spectator chat is read-only", 403);
+        const input = await body(req);
+        const message = typeof input?.message === "string" ? input.message.trim() : "";
+        if (!message || message.length > MAX_CHAT_LENGTH || /[\u0000-\u001f\u007f]/.test(message)) {
+          throw failure("Enter a single-line message of 1–240 characters", 400);
+        }
+        const t = now();
+        if (t - (room.chatLastSent.get(seat) ?? -Infinity) < CHAT_COOLDOWN_MS) {
+          throw failure("Please wait a moment before sending another message", 429);
+        }
+        room.chatLastSent.set(seat, t);
+        room.chat.push({ id: ++room.nextChatId, seat, message, time: t });
+        if (room.chat.length > MAX_CHAT_MESSAGES) room.chat.shift();
+        return json(res, 200, publish(room));
+      }
+      if (action === "camera" && req.method === "GET") {
+        const t = now();
+        const cameras = {};
+        for (const n of [1, 2]) {
+          const camera = room.cameras.get(n);
+          const live = !!camera?.image && t - camera.lastSeen <= CAMERA_FRAME_TTL;
+          if (!live) {
+            if (camera) camera.image = null;
+            cameras[n] = { live: false, id: 0 };
+          } else cameras[n] = { live: true, id: camera.id,
+            ...(url.searchParams.get("p" + n) === String(camera.id) ? {} : { image: camera.image }) };
+        }
+        return json(res, 200, cameras);
+      }
+      if (action === "camera" && req.method === "POST") {
+        if (role !== "player") throw failure("Only players may share their own camera", 403);
+        const input = await body(req, CAMERA_FRAME_MAX + 1024);
+        if (input?.type === "start") {
+          const generation = token();
+          room.cameras.set(seat, { generation, image: null, id: 0, lastSeen: now(), lastFrame: -Infinity });
+          return json(res, 200, { generation });
+        }
+        const camera = room.cameras.get(seat);
+        if (!camera || input?.generation !== camera.generation) throw failure("Camera session has ended", 409);
+        if (input.type === "stop") {
+          room.cameras.delete(seat);
+          return json(res, 200, { live: false });
+        }
+        if (input.type !== "frame") throw failure("Unknown camera request", 400);
+        const image = input.image;
+        if (typeof image !== "string" || image.length > CAMERA_FRAME_MAX ||
+            !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(image)) {
+          throw failure("Invalid camera frame", 400);
+        }
+        const decoded = Buffer.from(image.slice(23), "base64");
+        if (decoded.length < 4 || decoded[0] !== 0xff || decoded[1] !== 0xd8 ||
+            decoded.at(-2) !== 0xff || decoded.at(-1) !== 0xd9) throw failure("Invalid JPEG frame", 400);
+        const t = now();
+        if (t - camera.lastFrame < CAMERA_FRAME_INTERVAL) throw failure("Camera frames are arriving too quickly", 429);
+        camera.image = image; camera.id = ++room.cameraSeq; camera.lastFrame = t; camera.lastSeen = t;
+        return json(res, 200, { id: camera.id });
+      }
       if (action === "events" && req.method === "GET") {
-        if ([...room.streams].filter((s) => s.seat === seat).length >= 2) {
-          throw failure("Too many open tabs for this player", 429);
+        if ([...room.streams].filter((s) => s.key === key).length >= 2) {
+          throw failure("Too many open tabs for this room session", 429);
         }
         res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache, no-transform",
           "Connection": "keep-alive", "X-Accel-Buffering": "no" });
         res.flushHeaders?.();
-        const stream = { res, seat, blocked: false };
+        const stream = { res, key, blocked: false };
         room.streams.add(stream);
-        res.write("data: " + JSON.stringify(room.latest) + "\n\n");
-        res.on("drain", () => { stream.blocked = false; if (!res.destroyed) res.write("data: " + JSON.stringify(room.latest) + "\n\n"); });
-        res.on("close", () => { room.streams.delete(stream); room.lastSeen = now(); });
+        if (watcherCount(room, now()) !== room.latest.spectatorCount) publish(room);
+        else stream.blocked = !res.write("data: " + JSON.stringify(room.latest) + "\n\n");
+        res.on("drain", () => {
+          if (!res.destroyed) stream.blocked = !res.write("data: " + JSON.stringify(room.latest) + "\n\n");
+        });
+        res.on("close", () => {
+          room.streams.delete(stream);
+          room.lastSeen = now();
+          // Brief grace permits streaming reconnects and polling fallback.
+          if (role === "spectator" && room.watchers.has(key)) room.watchers.get(key).lastSeen = room.lastSeen;
+        });
         return;
       }
       throw failure("Method not allowed", 405);
